@@ -1,0 +1,1442 @@
+'use strict';
+
+const { app, BrowserWindow, ipcMain, session, screen, shell } = require('electron');
+const path = require('node:path');
+const fs = require('node:fs');
+const os = require('node:os');
+const http = require('node:http');
+const crypto = require('node:crypto');
+
+const DATA_DIR = path.join(os.homedir(), '.douyin-widget');
+const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+const PARTITION = 'persist:douyin';
+// 默认 UA 带 Electron 会被创作者中心当成不支持的浏览器，必须伪装成 Chrome
+const UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+// 本次启动时间：小窗的“较上次”只跟本次运行内的刷新比较，不跨重启
+const SESSION_START = Date.now();
+const CARD_W = 320;
+const CARD_H = 222;
+const CARD_H_EXPANDED = 720;
+
+// ---------------------------------------------------------------- config
+
+// screenshot/test mode uses an isolated profile so it can run beside the real app
+if (process.env.WIDGET_SHOT) {
+  app.setPath('userData', path.join(os.tmpdir(), 'douyin-widget-shot'));
+}
+
+// only one widget instance at a time: a second launch just focuses the existing one
+if (!app.requestSingleInstanceLock()) {
+  app.exit(0);
+}
+app.on('second-instance', () => {
+  if (win && !win.isDestroyed()) {
+    win.show();
+    win.focus();
+  }
+});
+
+const DEFAULT_CFG = {
+  videoUrl: '',
+  videoId: '',
+  title: '',
+  publishedAt: '',
+  playCount: null,
+  playUpdatedAt: 0,
+  playSource: '',
+  diggCount: null,
+  commentCount: null,
+  followerCount: null,
+  showDigg: true,
+  showComment: true,
+  showFans: true,
+  auto: true,
+  refreshMinutes: 10,
+  history: [],
+  bounds: null,
+  openAtLogin: false,
+  // 只走网页抓取；不保存任何开放平台密钥/令牌
+  sourceMode: 'scrape',
+};
+
+// 旧版本曾把开放平台凭证写进配置文件，读取时一律丢弃，之后保存也不会再写回
+const LEGACY_SECRET_KEYS = [
+  'clientKey',
+  'clientSecret',
+  'redirectUri',
+  'openId',
+  'accessToken',
+  'accessExpiresAt',
+  'refreshToken',
+  'refreshExpiresAt',
+  'authScope',
+  'authAt',
+];
+
+function loadCfg() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    const merged = { ...DEFAULT_CFG, ...raw };
+    for (const k of LEGACY_SECRET_KEYS) delete merged[k];
+    // 官方接口入口已从界面隐藏：旧配置里的 auto/official 也一律按网页抓取运行
+    merged.sourceMode = 'scrape';
+    return merged;
+  } catch {
+    return { ...DEFAULT_CFG };
+  }
+}
+
+function saveCfg() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2));
+  } catch (e) {
+    console.error('saveCfg failed', e);
+  }
+}
+
+let cfg = loadCfg();
+let win = null;
+let loginWin = null;
+let fetching = false;
+let loginPoll = null;
+let refreshTimer = null;
+let nextRefreshAt = 0;
+let status = { kind: 'idle', msg: '' };
+let lastLog = [];
+// 网页抓取的登录账号（用于设置面板显示“已登录：昵称”）
+let webAcct = { loggedIn: false, nickname: '' };
+let webAcctReady = false;
+
+// ---------------------------------------------------------------- helpers
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function setStatus(kind, msg) {
+  status = { kind, msg: msg || '' };
+  pushState();
+}
+
+function publicState() {
+  return {
+    videoId: cfg.videoId,
+    videoUrl: cfg.videoUrl,
+    title: cfg.title,
+    publishedAt: cfg.publishedAt,
+    playCount: cfg.playCount,
+    playUpdatedAt: cfg.playUpdatedAt,
+    playSource: cfg.playSource,
+    diggCount: cfg.diggCount,
+    commentCount: cfg.commentCount,
+    followerCount: cfg.followerCount,
+    showDigg: cfg.showDigg !== false,
+    showComment: cfg.showComment !== false,
+    showFans: cfg.showFans !== false,
+    auto: cfg.auto,
+    refreshMinutes: cfg.refreshMinutes,
+    history: cfg.history.slice(-12),
+    sessionStart: SESSION_START,
+    openAtLogin: !!cfg.openAtLogin,
+    status,
+    nextRefreshAt,
+    fetching,
+    // 网页抓取登录态
+    webAcctReady,
+    webLoggedIn: webAcct.loggedIn,
+    webNickname: webAcct.nickname,
+    // 官方接口已弃用，不再持有任何凭证
+    sourceMode: 'scrape',
+    clientKey: '',
+    hasSecret: false,
+    redirectUri: '',
+    authorized: false,
+    openId: '',
+    authExpiresAt: 0,
+    authScope: '',
+  };
+}
+
+function pushState() {
+  if (win && !win.isDestroyed()) {
+    win.webContents.send('state', publicState());
+  }
+}
+
+function writeLog(lines) {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(path.join(DATA_DIR, 'last-fetch.log'), lines.join('\n'));
+  } catch {}
+}
+
+// 抓取历史：一行一条摘要，追加写；超过 200KB 自动裁掉前半段（仍保留上千条）
+const HISTORY_LOG = path.join(DATA_DIR, 'fetch-history.log');
+const APP_LOG = path.join(DATA_DIR, 'app.log');
+const HISTORY_MAX = 200 * 1024;
+const APP_MAX = 50 * 1024;
+
+function logHistory(line) {
+  appendCapped(HISTORY_LOG, `${new Date().toISOString()} ${line}`, HISTORY_MAX);
+}
+
+function logApp(line) {
+  appendCapped(APP_LOG, `${new Date().toISOString()} ${line}`, APP_MAX);
+}
+
+const { extractVideoId, scanForVideo } = require('./lib/scan');
+const { appendCapped } = require('./lib/log');
+
+// ---------------------------------------------------------------- video id parsing
+
+async function resolveShortLink(input) {
+  const m = String(input || '').match(/https?:\/\/[^\s，。！？、"'<>]+/);
+  if (!m) return input;
+  const url = m[0];
+  const direct = extractVideoId(url);
+  if (direct) return url;
+  try {
+    const res = await fetch(url, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(12000),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+    });
+    return res.url || url;
+  } catch (e) {
+    return url;
+  }
+}
+
+// ---------------------------------------------------------------- login
+
+async function hasLogin() {
+  const ses = session.fromPartition(PARTITION);
+  try {
+    const cs = await ses.cookies.get({});
+    const names = new Set(['sessionid', 'sessionid_ss', 'sid_tt']);
+    return cs.some((c) => names.has(c.name) && /(^|\.)douyin\.com$/.test(String(c.domain || '').replace(/^\./, '.')));
+  } catch {
+    return false;
+  }
+}
+
+async function openLoginWindow() {
+  if (loginWin && !loginWin.isDestroyed()) {
+    loginWin.focus();
+    return;
+  }
+  loginWin = new BrowserWindow({
+    width: 500,
+    height: 720,
+    title: '登录抖音（完成后自动关闭）',
+    alwaysOnTop: true,
+    webPreferences: {
+      partition: PARTITION,
+      contextIsolation: true,
+    },
+  });
+  loginWin.loadURL('https://creator.douyin.com/').catch(() => {});
+  loginWin.on('closed', () => {
+    loginWin = null;
+    stopLoginPoll();
+  });
+  startLoginPoll();
+}
+
+function stopLoginPoll() {
+  if (loginPoll) {
+    clearInterval(loginPoll);
+    loginPoll = null;
+  }
+}
+
+function startLoginPoll() {
+  stopLoginPoll();
+  loginPoll = setInterval(async () => {
+    if (await hasLogin()) {
+      stopLoginPoll();
+      if (loginWin && !loginWin.isDestroyed()) loginWin.close();
+      setStatus('fetching', '登录成功，正在抓取播放量…');
+      refreshWebAccount();
+      refreshNow();
+    }
+  }, 1500);
+}
+
+// 用创作者中心的用户信息接口取昵称（同 session 自动带 cookie）
+async function fetchWebNickname() {
+  const ses = session.fromPartition(PARTITION);
+  try {
+    const res = await ses.fetch('https://creator.douyin.com/web/api/media/user/info/', {
+      method: 'GET',
+      headers: { accept: 'application/json', referer: 'https://creator.douyin.com/' },
+    });
+    if (!res.ok) return '';
+    const j = await res.json();
+    const u = (j && j.user) || j || {};
+    const nick = u.nickname || u.nick_name || u.screen_name || '';
+    return typeof nick === 'string' ? nick : '';
+  } catch {
+    return '';
+  }
+}
+
+async function refreshWebAccount() {
+  let logged = false;
+  try {
+    logged = await hasLogin();
+  } catch {}
+  let nickname = logged ? webAcct.nickname : '';
+  if (logged && !nickname) nickname = await fetchWebNickname();
+  const changed = !webAcctReady || logged !== webAcct.loggedIn || nickname !== webAcct.nickname;
+  webAcct = { loggedIn: logged, nickname };
+  webAcctReady = true;
+  if (changed) pushState();
+  return webAcct;
+}
+
+// 在创作者中心页面上下文里执行：直接调「内容管理 → 作品」列表接口，拿到自己作品（含目标视频）的播放量
+// 同源请求自带 cookie，接口不需要签名参数；按 max_cursor 分页找目标视频
+const pageWorkListScript = `async function (videoId) {
+  const out = { found: null, pages: 0, items: 0, needLogin: false };
+  try {
+    let cursor = 0;
+    for (let page = 0; page < 8; page++) {
+      const url =
+        '/janus/douyin/creator/pc/work_list?status=0&count=12&max_cursor=' +
+        encodeURIComponent(String(cursor)) +
+        '&scene=star_atlas&device_platform=android&creator_pc_work_manage_version=1&aid=1128';
+      const r = await fetch(url, {
+        credentials: 'include',
+        headers: { accept: 'application/json, text/plain, */*' },
+      });
+      if (r.status === 401 || r.status === 403) {
+        out.needLogin = true;
+        break;
+      }
+      if (!r.ok) {
+        out.error = 'http ' + r.status;
+        break;
+      }
+      const text = await r.text();
+      let j;
+      try {
+        j = JSON.parse(text);
+      } catch (e) {
+        out.error = 'not json: ' + text.slice(0, 80);
+        break;
+      }
+      if (j.status_code && j.status_code !== 0) {
+        out.error = 'status_code ' + j.status_code;
+        break;
+      }
+      const list = Array.isArray(j.aweme_list) ? j.aweme_list : [];
+      out.pages++;
+      out.items += list.length;
+      const it = list.find(
+        (x) =>
+          x &&
+          (String(x.aweme_id) === videoId ||
+            String(x.group_id || '') === videoId ||
+            String(x.item_id || '') === videoId)
+      );
+      if (it) {
+        const st = it.statistics || {};
+        let play = st.play_count;
+        if (typeof play === 'string' && /^\\d+$/.test(play)) play = Number(play);
+        if (typeof play !== 'number' || !isFinite(play)) play = null;
+        const ct = Number(it.create_time) > 1e9 ? Number(it.create_time) : null;
+        const num = (v) => {
+          if (typeof v === 'string' && /^\\d+$/.test(v)) v = Number(v);
+          return typeof v === 'number' && isFinite(v) ? v : null;
+        };
+        out.found = {
+          play: play,
+          createTime: ct,
+          title: String(it.desc || it.caption || it.item_title || '').trim() || null,
+          digg: num(st.digg_count),
+          comment: num(st.comment_count),
+          follower: num(it.author && it.author.follower_count),
+        };
+        break;
+      }
+      if (!j.has_more || !j.max_cursor || String(j.max_cursor) === String(cursor)) break;
+      cursor = j.max_cursor;
+    }
+  } catch (e) {
+    out.error = String(e);
+  }
+  return out;
+}`;
+
+async function fetchCreatorWork(videoId) {
+  const w = new BrowserWindow({
+    show: false,
+    width: 1360,
+    height: 900,
+    webPreferences: {
+      partition: PARTITION,
+      backgroundThrottling: false,
+      contextIsolation: true,
+      sandbox: false,
+    },
+  });
+  w.webContents.setAudioMuted(true);
+  w.webContents.setUserAgent(UA);
+  const started = Date.now();
+  try {
+    w.loadURL('https://creator.douyin.com/creator-micro/content/manage').catch(() => {});
+    await Promise.race([
+      new Promise((resolve) => w.webContents.once('dom-ready', resolve)),
+      sleep(10000),
+    ]);
+    let finalUrl = '';
+    try {
+      finalUrl = w.webContents.getURL();
+    } catch {}
+    lastLog.push('== creator manage (' + (Date.now() - started) + 'ms) ' + finalUrl);
+    try {
+      writeLog(lastLog);
+    } catch {}
+    if (/login|passport|sso/i.test(finalUrl)) {
+      return { play: null, createTime: null, title: null, source: '', needLogin: true };
+    }
+
+    let out = null;
+    for (let i = 0; i < 4; i++) {
+      try {
+        out = await Promise.race([
+          w.webContents.executeJavaScript(`(${pageWorkListScript})(${JSON.stringify(videoId)})`),
+          sleep(8000).then(() => ({ error: 'timeout' })),
+        ]);
+      } catch (e) {
+        out = { error: String((e && e.message) || e) };
+      }
+      if (out && (out.found || out.needLogin || (!out.error && out.pages > 0))) break;
+      lastLog.push('   work_list retry ' + i + ': ' + JSON.stringify(out));
+      await sleep(1200);
+    }
+    if (out && out.found) {
+      const f = out.found;
+      lastLog.push(
+        '== work_list pages=' + out.pages + ' items=' + out.items + ' play=' + f.play + ' createTime=' + f.createTime
+      );
+      return {
+        play: f.play,
+        createTime: f.createTime,
+        title: f.title,
+        digg: f.digg != null ? f.digg : null,
+        comment: f.comment != null ? f.comment : null,
+        follower: f.follower != null ? f.follower : null,
+        source: 'https://creator.douyin.com/janus/douyin/creator/pc/work_list',
+        needLogin: false,
+      };
+    }
+    lastLog.push('== work_list no match: ' + JSON.stringify(out));
+    return { play: null, createTime: null, title: null, source: '', needLogin: !!(out && out.needLogin) };
+  } catch (e) {
+    lastLog.push('== work_list error: ' + String((e && e.stack) || e));
+    return { play: null, createTime: null, title: null, source: '', needLogin: false };
+  } finally {
+    try {
+      w.destroy();
+    } catch {}
+  }
+}
+
+// open url in a hidden window, capture json responses, look for our video's stats
+async function attemptFetch(url, videoId, waitMs, opts = {}) {
+  const w = new BrowserWindow({
+    show: false,
+    width: 1360,
+    height: 900,
+    webPreferences: {
+      partition: PARTITION,
+      backgroundThrottling: false,
+      contextIsolation: true,
+      sandbox: false,
+    },
+  });
+  w.webContents.setAudioMuted(true);
+  w.webContents.setUserAgent(UA);
+  const dbg = w.webContents.debugger;
+  const entries = []; // {url, parsed, scanned}
+  const pending = new Map();
+  const urls = [];
+  let dbgOk = false;
+
+  // 先让页面开始加载：Electron 里对空窗口直接 sendCommand('Network.enable') 会一直无响应
+  const loadStart = Date.now();
+  w.loadURL(url).catch(() => {});
+  try {
+    await Promise.race([
+      new Promise((resolve) => w.webContents.once('dom-ready', resolve)),
+      sleep(10000),
+    ]);
+  } catch {}
+  lastLog.push('== attempt ' + url + ' (dom-ready ' + (Date.now() - loadStart) + 'ms)');
+  try {
+    writeLog(lastLog);
+  } catch {}
+
+  try {
+    dbg.attach('1.3');
+    dbg.on('message', async (_e, method, params) => {
+      try {
+        if (method === 'Network.responseReceived') {
+          const r = params.response || {};
+          const u = r.url || '';
+          if (/douyin\.com/.test(u) && !/\.(png|jpe?g|webp|gif|svg|css|woff2?|ttf|otf|ico|mp4|m3u8|js)(\?|$)/i.test(u)) {
+            pending.set(params.requestId, u);
+          }
+        } else if (method === 'Network.loadingFinished') {
+          const u = pending.get(params.requestId);
+          if (!u || entries.length > 300) return;
+          pending.delete(params.requestId);
+          const res = await dbg.sendCommand('Network.getResponseBody', { requestId: params.requestId });
+          let body = res.body || '';
+          if (res.base64Encoded) body = Buffer.from(body, 'base64').toString('utf8');
+          const trimmed = body.trim();
+          if (entries.length < 300 && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
+            try {
+              entries.push({ url: u, parsed: JSON.parse(trimmed), scanned: false });
+            } catch {}
+          }
+        } else if (method === 'Network.loadingFailed') {
+          pending.delete(params.requestId);
+        }
+      } catch {}
+    });
+    const ok = await Promise.race([
+      dbg.sendCommand('Network.enable').then(() => true),
+      sleep(3000).then(() => false),
+    ]);
+    dbgOk = !!ok;
+    if (!dbgOk) lastLog.push('Network.enable timeout');
+  } catch (e) {
+    lastLog.push('debugger attach failed: ' + e.message);
+  }
+
+  if (dbgOk) {
+    // 挂上监听后重新加载一次，确保页面接口的响应能被完整抓到
+    try {
+      const reloaded = new Promise((resolve) => w.webContents.once('did-finish-load', resolve));
+      w.webContents.reload();
+      await Promise.race([reloaded, sleep(12000)]);
+    } catch {}
+  }
+
+  let finalUrl = '';
+  lastLog.push('== attempt ' + url + ' (debugger ' + (dbgOk ? 'ok' : 'no') + ', ' + (Date.now() - loadStart) + 'ms)');
+  try {
+    writeLog(lastLog);
+  } catch {}
+  try {
+    finalUrl = w.webContents.getURL();
+  } catch {}
+
+  const start = Date.now();
+  let found = null;
+  let lastScroll = Date.now();
+  while (Date.now() - start < waitMs) {
+    await sleep(500);
+    try {
+      if (w.isDestroyed()) break;
+    } catch {}
+    // creator center keeps the list behind a scroll container: nudge it to load more items
+    if (opts.scroll && Date.now() - lastScroll > 2500) {
+      lastScroll = Date.now();
+      try {
+        await Promise.race([
+          w.webContents
+            .executeJavaScript(
+              `(() => {
+            const se = document.scrollingElement || document.documentElement;
+            window.scrollBy(0, 1400);
+            const all = document.querySelectorAll('*');
+            for (const n of all) {
+              if (n.scrollHeight > n.clientHeight + 200 && n.clientHeight > 300) n.scrollTop += 1300;
+            }
+            return se.scrollTop;
+          })()`
+            )
+            .catch(() => {}),
+          sleep(2500),
+        ]);
+      } catch {}
+    }
+    for (const e of entries) {
+      if (e.scanned) continue;
+      e.scanned = true;
+      const r = scanForVideo(e.parsed, videoId);
+      if (r && (r.play != null || r.createTime != null)) {
+        if (!found) found = { play: null, createTime: null, title: null, source: e.url };
+        if (found.play == null && r.play != null) {
+          found.play = r.play;
+          found.source = e.url;
+        }
+        if (found.createTime == null && r.createTime != null) found.createTime = r.createTime;
+        if (!found.title && r.title) found.title = r.title;
+      }
+    }
+    if (found && found.play != null && found.createTime != null) break;
+  }
+
+  lastLog.push('-- attempt done: ' + url);
+  lastLog.push('   final url: ' + finalUrl);
+  if (/login|passport|sso/i.test(finalUrl)) lastLog.push('   redirected to login page');
+  lastLog.push('   json responses: ' + entries.length + ', interesting: ' + urls.slice(0, 20).join(' | '));
+  lastLog.push('   found: ' + JSON.stringify(found));
+  if (!found) {
+    const cand = entries
+      .filter((e) => JSON.stringify(e.parsed).includes(videoId))
+      .slice(0, 5)
+      .map((e) => e.url);
+    lastLog.push('   responses containing video id: ' + cand.join(' | '));
+    const sample = entries
+      .filter((e) => /creator\.douyin\.com/.test(e.url))
+      .slice(0, 6)
+      .map((e) => e.url.replace(/\?.*$/, ''));
+    lastLog.push('   creator json urls: ' + [...new Set(sample)].join(' | '));
+  }
+
+  try {
+    dbg.detach();
+  } catch {}
+  try {
+    w.destroy();
+  } catch {}
+  return {
+    play: null,
+    createTime: null,
+    title: null,
+    source: '',
+    needLogin: /login|passport|sso/i.test(finalUrl),
+    ...(found || {}),
+  };
+}
+
+// ---------------------------------------------------------------- refresh
+
+// ---------------------------------------------------------------- official open api
+
+const OPEN_API = 'https://open.douyin.com';
+const OAUTH_SCOPE = 'video.data.bind';
+
+let authWin = null;
+let callbackServer = null;
+let pendingAuth = null;
+let finishingAuth = false;
+let lastAuthError = '';
+
+function applyTokens(d) {
+  const now = Date.now();
+  if (d.access_token) {
+    cfg.accessToken = d.access_token;
+    const exp = Number(d.expires_in) || 15 * 86400;
+    cfg.accessExpiresAt = now + exp * 1000;
+  }
+  if (d.refresh_token) {
+    cfg.refreshToken = d.refresh_token;
+    const exp = Number(d.refresh_expires_in) || 30 * 86400;
+    cfg.refreshExpiresAt = now + exp * 1000;
+  }
+  if (d.open_id) cfg.openId = d.open_id;
+  if (d.scope) cfg.authScope = d.scope;
+  cfg.authAt = now;
+  saveCfg();
+}
+
+function tokenFresh() {
+  return !!cfg.accessToken && Date.now() < cfg.accessExpiresAt - 120000;
+}
+
+async function requestToken(code) {
+  const params = {
+    client_key: cfg.clientKey,
+    client_secret: cfg.clientSecret,
+    code,
+    grant_type: 'authorization_code',
+  };
+  lastAuthError = '';
+  // 官方文档以 POST 表单为准；同时兼容 query 传参的旧写法
+  try {
+    const res = await fetch(OPEN_API + '/oauth/access_token/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(params).toString(),
+      signal: AbortSignal.timeout(15000),
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    const d = json && json.data;
+    if (d && d.access_token) return d;
+    lastAuthError = `POST ${res.status}: ${String(text).slice(0, 300)}`;
+  } catch (e) {
+    lastAuthError = 'POST error: ' + (e && e.message ? e.message : e);
+  }
+  try {
+    const u = new URL(OPEN_API + '/oauth/access_token/');
+    Object.entries(params).forEach(([k, v]) => u.searchParams.set(k, v));
+    const res = await fetch(u, { signal: AbortSignal.timeout(15000) });
+    const text = await res.text();
+    lastAuthError += ` | GET ${res.status}: ${String(text).slice(0, 300)}`;
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    const d = json && json.data;
+    if (d && d.access_token) return d;
+  } catch (e) {
+    lastAuthError += ' | GET error: ' + (e && e.message ? e.message : e);
+  }
+  throw new Error(lastAuthError || '换取 access_token 失败');
+}
+
+async function refreshAccessToken() {
+  if (!cfg.refreshToken) return false;
+  const params = { client_key: cfg.clientKey, grant_type: 'refresh_token', refresh_token: cfg.refreshToken };
+  for (const extra of [{}, { client_secret: cfg.clientSecret }]) {
+    try {
+      const res = await fetch(OPEN_API + '/oauth/refresh_token/', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ ...params, ...extra }).toString(),
+        signal: AbortSignal.timeout(15000),
+      });
+      const text = await res.text();
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {}
+      lastLog.push('[refresh_token] ' + res.status + ' ' + String(text).slice(0, 300));
+      const d = json && json.data;
+      if (d && d.access_token) {
+        applyTokens(d);
+        return true;
+      }
+    } catch (e) {
+      lastLog.push('[refresh_token] error: ' + (e && e.message ? e.message : e));
+    }
+  }
+  return false;
+}
+
+async function ensureToken() {
+  if (tokenFresh()) return true;
+  if (cfg.refreshToken && (!cfg.refreshExpiresAt || Date.now() < cfg.refreshExpiresAt - 60000)) {
+    try {
+      if (await refreshAccessToken()) return true;
+    } catch (e) {
+      lastLog.push('refresh failed: ' + (e && e.message ? e.message : e));
+    }
+  }
+  return tokenFresh();
+}
+
+const OPEN_ERR_HINT = {
+  28001003: 'access_token 无效，需要重新授权',
+  28001008: 'access_token 过期，需要重新授权',
+  28001016: '应用已被封禁或下线',
+  28001014: '应用未授权任何能力',
+  28001018: '应用未开通「视频数据」能力，去控制台-权限管理申请',
+  28001019: '该能力已被封禁',
+  28003017: '接口调用额度已用完',
+  28001007: '参数不合法',
+  2100005: '参数错误',
+};
+
+const AUTH_EXPIRED_CODES = new Set([10008, 2190008, 28001008, 28001003]);
+
+async function callVideoData() {
+  const u = new URL(OPEN_API + '/api/douyin/v1/video/video_data/');
+  u.searchParams.set('open_id', cfg.openId || '');
+  const res = await fetch(u, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'access-token': cfg.accessToken },
+    body: JSON.stringify({ video_ids: [cfg.videoId] }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const text = await res.text().catch(() => '');
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {}
+  lastLog.push('[official] http=' + res.status + ' body=' + String(text).slice(0, 800));
+  const extra = (json && json.extra) || {};
+  const data = (json && json.data) || {};
+  return { json, text, status: res.status, code: extra.error_code || data.error_code || 0, desc: extra.description || data.description || '' };
+}
+
+async function fetchOfficial() {
+  let r = await callVideoData();
+  if (AUTH_EXPIRED_CODES.has(r.code) && cfg.refreshToken) {
+    if (await refreshAccessToken()) r = await callVideoData();
+  }
+  if (r.code) {
+    if (AUTH_EXPIRED_CODES.has(r.code)) {
+      return { ok: false, needAuth: true, error: OPEN_ERR_HINT[r.code] || r.desc || `错误码 ${r.code}` };
+    }
+    return { ok: false, error: OPEN_ERR_HINT[r.code] || r.desc || `错误码 ${r.code}` };
+  }
+  const list = (r.json && r.json.data && r.json.data.list) || [];
+  const it = list[0];
+  if (!it) return { ok: false, error: '接口返回空列表（可能视频不在 30 天内或未公开）' };
+  const stats = it.statistics || {};
+  const play = stats.play_count != null ? Number(stats.play_count) : null;
+  if (play == null || !Number.isFinite(play)) return { ok: false, error: '接口没返回 play_count' };
+  return {
+    ok: true,
+    play,
+    createTime: it.create_time ? Number(it.create_time) : null,
+    title: it.title || null,
+  };
+}
+
+// 授权回调：本地 http 服务接 code（若回调地址是外部 https，则靠拦截窗口跳转拿 code）
+function startCallbackServer() {
+  return new Promise((resolve, reject) => {
+    if (callbackServer) return resolve(callbackServer);
+    let cb;
+    try {
+      cb = new URL(cfg.redirectUri || 'http://127.0.0.1:8765/callback');
+    } catch {
+      return resolve(null);
+    }
+    if (cb.protocol !== 'http:' || !/^(127\.0\.0\.1|localhost)$/.test(cb.hostname)) return resolve(null);
+    const port = Number(cb.port || 80);
+    const srv = http.createServer((req, res) => {
+      try {
+        const reqUrl = new URL(req.url, 'http://127.0.0.1');
+        if (reqUrl.pathname.replace(/\/$/, '') === cb.pathname.replace(/\/$/, '')) {
+          const code = reqUrl.searchParams.get('code');
+          const state = reqUrl.searchParams.get('state');
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          if (code && pendingAuth && state === pendingAuth.state) {
+            res.end(
+              '<html><body style="font-family:-apple-system,sans-serif;padding:48px;text-align:center;background:#131419;color:#eee"><h2>授权成功 ✅</h2><p style="color:#9aa">可以关闭这个页面了，小窗会自动开始抓播放量。</p></body></html>'
+            );
+            finishAuth(code);
+          } else {
+            res.end(
+              '<html><body style="font-family:-apple-system,sans-serif;padding:48px;text-align:center;background:#131419;color:#eee"><h2>没有拿到授权码</h2><p style="color:#9aa">请回到小窗重新点「授权」。</p></body></html>'
+            );
+          }
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      } catch {
+        try {
+          res.writeHead(500);
+          res.end();
+        } catch {}
+      }
+    });
+    srv.on('error', (e) => {
+      lastLog.push('callback server error: ' + e.message);
+      resolve(null);
+    });
+    srv.listen(port, '127.0.0.1', () => {
+      callbackServer = srv;
+      resolve(srv);
+    });
+  });
+}
+
+async function startAuth() {
+  if (!cfg.clientKey || !cfg.clientSecret) {
+    setStatus('error', '先在设置里填 Client Key 和 Client Secret');
+    return { ok: false };
+  }
+  try {
+    await startCallbackServer();
+  } catch (e) {
+    lastLog.push('callback server: ' + (e && e.message ? e.message : e));
+  }
+  const state = crypto.randomBytes(8).toString('hex');
+  pendingAuth = { state };
+  const redirect = cfg.redirectUri || 'http://127.0.0.1:8765/callback';
+  const u = new URL(OPEN_API + '/platform/oauth/connect');
+  u.searchParams.set('client_key', cfg.clientKey);
+  u.searchParams.set('response_type', 'code');
+  u.searchParams.set('scope', OAUTH_SCOPE);
+  u.searchParams.set('redirect_uri', redirect);
+  u.searchParams.set('state', state);
+
+  if (authWin && !authWin.isDestroyed()) {
+    authWin.loadURL(u.toString()).catch(() => {});
+    authWin.show();
+    authWin.focus();
+    return { ok: true };
+  }
+
+  authWin = new BrowserWindow({
+    width: 520,
+    height: 720,
+    title: '授权抖音开放平台（扫码后自动关闭）',
+    alwaysOnTop: true,
+    webPreferences: { partition: 'persist:douyin-open', contextIsolation: true },
+  });
+  authWin.loadURL(u.toString()).catch(() => {});
+
+  const grab = (event, url) => {
+    try {
+      if (!url || !/[?&]code=/.test(url)) return;
+      const sp = new URLSearchParams(url.split('?')[1].split('#')[0]);
+      const code = sp.get('code');
+      const st = sp.get('state');
+      if (code && pendingAuth && (!st || st === pendingAuth.state)) {
+        if (event && typeof event.preventDefault === 'function') event.preventDefault();
+        finishAuth(code);
+      }
+    } catch {}
+  };
+  authWin.webContents.on('will-navigate', (e, url) => grab(e, url));
+  authWin.webContents.on('will-redirect', (e, url) => grab(e, url));
+  authWin.webContents.on('did-navigate', (_e, url) => grab(null, url));
+
+  authWin.on('closed', () => {
+    authWin = null;
+    pendingAuth = null;
+  });
+  setTimeout(() => {
+    if (authWin && !authWin.isDestroyed()) authWin.close();
+  }, 8 * 60000);
+  return { ok: true };
+}
+
+async function finishAuth(code) {
+  if (finishingAuth) return;
+  finishingAuth = true;
+  setStatus('fetching', '授权成功，正在换取令牌…');
+  try {
+    const d = await requestToken(code);
+    applyTokens(d);
+    pendingAuth = null;
+    if (authWin && !authWin.isDestroyed()) authWin.close();
+    logApp(`authed scope=${cfg.authScope}`);
+    setStatus('fetching', '授权成功，正在抓取播放量…');
+    await refreshNow();
+  } catch (e) {
+    lastLog.push('finishAuth failed: ' + (e && e.stack ? e.stack : String(e)));
+    try {
+      writeLog(lastLog);
+    } catch {}
+    setStatus('error', '授权失败：' + String(e.message || e).slice(0, 90));
+  } finally {
+    finishingAuth = false;
+  }
+}
+
+// ---------------------------------------------------------------- refresh
+
+function activeSource() {
+  if (cfg.sourceMode === 'official') return 'official';
+  if (cfg.sourceMode === 'scrape') return 'scrape';
+  // auto：配了开放平台凭证就走官方，否则走网页抓取
+  return cfg.clientKey && cfg.clientSecret ? 'official' : 'scrape';
+}
+
+function applyPlayResult(play, createTime, title, sourceLabel, extra) {
+  if (play != null) {
+    cfg.playCount = play;
+    cfg.playUpdatedAt = Date.now();
+    cfg.playSource = sourceLabel;
+    cfg.history.push({ t: Date.now(), play });
+    if (cfg.history.length > 80) cfg.history = cfg.history.slice(-80);
+  }
+  if (extra) {
+    if (extra.digg != null) cfg.diggCount = extra.digg;
+    if (extra.comment != null) cfg.commentCount = extra.comment;
+    if (extra.follower != null) cfg.followerCount = extra.follower;
+  }
+  if (createTime != null && !cfg.publishedAt) {
+    cfg.publishedAt = new Date(createTime * 1000).toISOString();
+  }
+  if (title && !cfg.title) cfg.title = String(title).slice(0, 60);
+  saveCfg();
+}
+
+async function refreshOfficial() {
+  if (!cfg.clientKey || !cfg.clientSecret) {
+    setStatus('need_auth', '先填开放平台的 Client Key / Secret');
+    return { ok: false };
+  }
+  if (!cfg.accessToken && !cfg.refreshToken) {
+    setStatus('need_auth', '还没授权官方接口 · 点 ⚙ →「授权抖音账号」');
+    return { ok: false };
+  }
+
+  fetching = true;
+  lastLog = [];
+  setStatus('fetching', '正在通过官方接口抓取…');
+
+  let res = null;
+  try {
+    if (!(await ensureToken())) {
+      fetching = false;
+      setStatus('need_auth', '授权已过期，点 ⚙ 重新授权抖音账号');
+      scheduleRefresh();
+      return { ok: false };
+    }
+    res = await fetchOfficial();
+  } catch (e) {
+    lastLog.push('official error: ' + (e && e.stack ? e.stack : String(e)));
+    res = { ok: false, error: '网络错误：' + String((e && e.message) || e) };
+  }
+  fetching = false;
+
+  if (res && res.ok) {
+    applyPlayResult(res.play, res.createTime, res.title, '官方接口');
+    try {
+      lastLog.push('official play=' + res.play + ' createTime=' + res.createTime);
+      writeLog(lastLog);
+    } catch {}
+    logHistory(`official ok play=${res.play}`);
+    setStatus('ok', '');
+    scheduleRefresh();
+    return { ok: true };
+  }
+
+  try {
+    lastLog.push('official failed: ' + JSON.stringify(res));
+    writeLog(lastLog);
+  } catch {}
+  logHistory(`official fail ${JSON.stringify(res).slice(0, 200)}`);
+  if (res && res.needAuth) {
+    setStatus('need_auth', (res.error || '授权失效') + '，点 ⚙ 重新授权');
+  } else {
+    setStatus('error', '官方接口没拿到数据：' + ((res && res.error) || '未知错误'));
+  }
+  scheduleRefresh();
+  return { ok: false };
+}
+
+async function refreshScrape() {
+  if (!(await hasLogin())) {
+    setStatus('need_login', '未登录抖音，点设置扫码登录');
+    return { ok: false, needLogin: true };
+  }
+
+  fetching = true;
+  lastLog = [];
+  const t0 = Date.now();
+  let errMsg = '';
+  refreshWebAccount();
+  setStatus('fetching', '正在抓取播放量…');
+
+  let play = null;
+  let createTime = null;
+  let title = null;
+  let source = '';
+  let extra = null;
+  let needLoginHits = 0;
+  try {
+    // 主路径：创作者中心「作品管理」列表接口（快，通常 3 秒内出结果）
+    const r0 = await fetchCreatorWork(cfg.videoId);
+    if (r0) {
+      play = r0.play;
+      createTime = r0.createTime;
+      title = r0.title;
+      source = r0.source;
+      extra = { digg: r0.digg, comment: r0.comment, follower: r0.follower };
+      if (r0.needLogin) needLoginHits++;
+    }
+    // 兜底：旧路径（数据中心页面 / 公开视频页），主路径没拿全时再跑
+    if (play == null || createTime == null || !title) {
+      const r1 = await attemptFetch(
+        'https://creator.douyin.com/creator-micro/data-center/content',
+        cfg.videoId,
+        22000,
+        { scroll: true }
+      );
+      if (r1) {
+        if (play == null && r1.play != null) {
+          play = r1.play;
+          source = r1.source;
+        }
+        if (createTime == null) createTime = r1.createTime;
+        if (!title) title = r1.title;
+        if (r1.needLogin) needLoginHits++;
+      }
+    }
+    if (play == null || createTime == null || !title) {
+      const r2 = await attemptFetch('https://www.douyin.com/video/' + cfg.videoId, cfg.videoId, 14000);
+      if (r2) {
+        if (r2.needLogin) needLoginHits++;
+        if (play == null && r2.play != null) {
+          play = r2.play;
+          source = r2.source;
+        }
+        if (createTime == null) createTime = r2.createTime;
+        if (!title) title = r2.title;
+      }
+    }
+  } catch (e) {
+    errMsg = String((e && e.message) || e);
+    lastLog.push('refresh error: ' + (e && e.stack ? e.stack : String(e)));
+  }
+
+  fetching = false;
+
+  if (play != null) {
+    needLoginHits = 0;
+    applyPlayResult(play, createTime, title, /creator\.douyin/.test(source) ? '创作者中心' : '抖音网页', extra);
+  } else {
+    saveCfg();
+  }
+
+  try {
+    lastLog.push(
+      'play=' + play + ' createTime=' + createTime + ' digg=' + cfg.diggCount + ' comment=' + cfg.commentCount + ' follower=' + cfg.followerCount + ' title=' + title
+    );
+    writeLog(lastLog);
+  } catch {}
+
+  const cost = Date.now() - t0;
+  if (play != null) {
+    logHistory(
+      `scrape ok ${cost}ms play=${play} digg=${cfg.diggCount} comment=${cfg.commentCount} follower=${cfg.followerCount} src=${/creator\.douyin/.test(source) ? 'creator' : 'web'}`
+    );
+  } else {
+    logHistory(`scrape fail ${cost}ms needLogin=${needLoginHits >= 1}${errMsg ? ' error=' + errMsg.slice(0, 160) : ''}`);
+  }
+
+  if (play != null) {
+    setStatus('ok', '');
+  } else if (needLoginHits >= 1) {
+    setStatus('need_login', '登录已过期，点设置重新扫码登录');
+  } else {
+    setStatus('error', '没抓到播放量（登录可能已过期，或页面改版）');
+  }
+  scheduleRefresh();
+  return { ok: play != null };
+}
+
+async function refreshNow() {
+  if (fetching) return { ok: false, busy: true };
+  if (!cfg.videoId) {
+    setStatus('need_config', '还没填视频链接');
+    return { ok: false };
+  }
+  if (activeSource() === 'official') return refreshOfficial();
+  return refreshScrape();
+}
+
+function scheduleRefresh() {
+  if (refreshTimer) {
+    clearInterval(refreshTimer);
+    refreshTimer = null;
+  }
+  const ms = Math.max(1, Number(cfg.refreshMinutes) || 10) * 60000;
+  if (cfg.auto && cfg.videoId) {
+    nextRefreshAt = Date.now() + ms;
+    refreshTimer = setInterval(() => {
+      refreshNow();
+    }, ms);
+  } else {
+    nextRefreshAt = 0;
+  }
+  pushState();
+}
+
+// ---------------------------------------------------------------- window
+
+function createWindow() {
+  const area = screen.getPrimaryDisplay().workArea;
+  let bounds = { width: CARD_W, height: CARD_H, x: area.x + area.width - CARD_W - 24, y: area.y + 56 };
+  if (cfg.bounds && Number.isFinite(cfg.bounds.x) && Number.isFinite(cfg.bounds.y)) {
+    bounds.x = Math.min(Math.max(cfg.bounds.x, area.x), area.x + area.width - CARD_W);
+    bounds.y = Math.min(Math.max(cfg.bounds.y, area.y), area.y + area.height - CARD_H);
+  }
+
+  win = new BrowserWindow({
+    ...bounds,
+    frame: false,
+    transparent: true,
+    hasShadow: true,
+    resizable: false,
+    movable: true,
+    fullscreenable: false,
+    maximizable: false,
+    minimizable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    backgroundColor: '#00000000',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+
+  win.setAlwaysOnTop(true, 'floating');
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  win.once('ready-to-show', () => {
+    win.showInactive();
+    pushState();
+  });
+
+  win.on('moved', () => {
+    if (!win || win.isDestroyed()) return;
+    const [x, y] = win.getPosition();
+    cfg.bounds = { x, y };
+    saveCfg();
+  });
+
+  win.on('closed', () => {
+    win = null;
+  });
+}
+
+function expandWindow(expanded) {
+  if (!win || win.isDestroyed()) return;
+  const b = win.getBounds();
+  win.setBounds({ x: b.x, y: b.y, width: CARD_W, height: expanded ? CARD_H_EXPANDED : CARD_H }, false);
+}
+
+// ---------------------------------------------------------------- ipc
+
+ipcMain.handle('get-state', () => publicState());
+
+ipcMain.handle('save-video', async (_e, payload) => {
+  const { videoUrl, publishedAt, auto, refreshMinutes } = payload || {};
+  if (typeof videoUrl === 'string') {
+    cfg.videoUrl = videoUrl.trim();
+    const resolved = await resolveShortLink(cfg.videoUrl);
+    const id = extractVideoId(resolved) || extractVideoId(cfg.videoUrl);
+    if (id && id !== cfg.videoId) {
+      // 换了视频：发布时间/播放量等清空，交给抓取自动读
+      cfg.videoId = id;
+      cfg.publishedAt = '';
+      cfg.title = '';
+      cfg.playCount = null;
+      cfg.playUpdatedAt = 0;
+      cfg.playSource = '';
+      cfg.diggCount = null;
+      cfg.commentCount = null;
+      cfg.history = [];
+    } else if (id) {
+      cfg.videoId = id;
+    }
+  }
+  if (typeof publishedAt === 'string') {
+    cfg.publishedAt = publishedAt ? new Date(publishedAt).toISOString() : '';
+  }
+  if (typeof auto === 'boolean') cfg.auto = auto;
+  if (refreshMinutes != null) cfg.refreshMinutes = Number(refreshMinutes) || 10;
+  saveCfg();
+  scheduleRefresh();
+  pushState();
+  const r = await refreshNow();
+  return { ...r, state: publicState() };
+});
+
+ipcMain.handle('set-metrics', (_e, payload) => {
+  const p = payload || {};
+  if (typeof p.showDigg === 'boolean') cfg.showDigg = p.showDigg;
+  if (typeof p.showComment === 'boolean') cfg.showComment = p.showComment;
+  if (typeof p.showFans === 'boolean') cfg.showFans = p.showFans;
+  saveCfg();
+  pushState();
+  return publicState();
+});
+
+ipcMain.handle('manual-play', (_e, n) => {
+  const v = Number(n);
+  if (!Number.isFinite(v) || v < 0) return publicState();
+  cfg.playCount = Math.round(v);
+  cfg.playUpdatedAt = Date.now();
+  cfg.playSource = '手动填写';
+  cfg.history.push({ t: Date.now(), play: cfg.playCount });
+  if (cfg.history.length > 80) cfg.history = cfg.history.slice(-80);
+  saveCfg();
+  setStatus('ok', '');
+  scheduleRefresh();
+  return publicState();
+});
+
+ipcMain.handle('refresh', async () => {
+  if (fetching) return { ok: false, busy: true };
+  return refreshNow();
+});
+
+ipcMain.handle('login', async () => {
+  openLoginWindow();
+  return true;
+});
+
+ipcMain.handle('set-auto', (_e, b) => {
+  cfg.auto = !!b;
+  saveCfg();
+  scheduleRefresh();
+  if (cfg.auto && cfg.videoId && status.kind !== 'fetching') refreshNow();
+  return publicState();
+});
+
+ipcMain.handle('set-interval', (_e, m) => {
+  cfg.refreshMinutes = Math.max(1, Number(m) || 10);
+  saveCfg();
+  scheduleRefresh();
+  return publicState();
+});
+
+ipcMain.handle('set-login-item', (_e, b) => {
+  cfg.openAtLogin = !!b;
+  saveCfg();
+  if (app.isPackaged) {
+    try {
+      app.setLoginItemSettings({ openAtLogin: cfg.openAtLogin, openAsHidden: true });
+    } catch {}
+  }
+  return publicState();
+});
+
+ipcMain.handle('save-open', async (_e, payload) => {
+  const p = payload || {};
+  const oldKey = cfg.clientKey;
+  if (typeof p.clientKey === 'string') cfg.clientKey = p.clientKey.trim();
+  if (typeof p.clientSecret === 'string' && p.clientSecret.trim() !== '') cfg.clientSecret = p.clientSecret.trim();
+  if (typeof p.redirectUri === 'string') cfg.redirectUri = p.redirectUri.trim() || 'http://127.0.0.1:8765/callback';
+  if (typeof p.sourceMode === 'string' && ['auto', 'official', 'scrape'].includes(p.sourceMode)) cfg.sourceMode = p.sourceMode;
+  if (cfg.clientKey !== oldKey) {
+    // 换了应用，旧令牌作废
+    cfg.accessToken = '';
+    cfg.refreshToken = '';
+    cfg.openId = '';
+    cfg.accessExpiresAt = 0;
+    cfg.refreshExpiresAt = 0;
+    cfg.authScope = '';
+  }
+  saveCfg();
+  pushState();
+  if (p.startAuth) await startAuth();
+  return publicState();
+});
+
+ipcMain.handle('start-auth', async () => {
+  await startAuth();
+  return publicState();
+});
+
+ipcMain.handle('disconnect-open', () => {
+  cfg.accessToken = '';
+  cfg.refreshToken = '';
+  cfg.openId = '';
+  cfg.accessExpiresAt = 0;
+  cfg.refreshExpiresAt = 0;
+  cfg.authScope = '';
+  saveCfg();
+  setStatus('need_auth', '已断开官方授权，需要时重新授权');
+  return publicState();
+});
+
+ipcMain.handle('set-source', async (_e, m) => {
+  cfg.sourceMode = ['auto', 'official', 'scrape'].includes(m) ? m : 'auto';
+  saveCfg();
+  pushState();
+  if (cfg.videoId) refreshNow();
+  return publicState();
+});
+
+ipcMain.handle('resize', (_e, expanded) => {
+  expandWindow(!!expanded);
+  return true;
+});
+
+ipcMain.handle('quit', () => {
+  app.quit();
+});
+
+ipcMain.handle('open-external', (_e, url) => {
+  if (/^https?:\/\//.test(url || '')) shell.openExternal(url);
+});
+
+// ---------------------------------------------------------------- lifecycle
+
+app.whenReady().then(async () => {
+  logApp(`start v${app.getVersion()} packaged=${app.isPackaged} argv=${process.argv.slice(1).join(' ')}`);
+  createWindow();
+  scheduleRefresh();
+  refreshWebAccount();
+
+  const shotPath = process.env.WIDGET_SHOT;
+  if (shotPath) {
+    // headless screenshot mode for development verification
+    win.webContents.once('did-finish-load', async () => {
+      await sleep(800);
+      const st = publicState();
+      const now = Date.now();
+      win.webContents.send('state', {
+        ...st,
+        videoId: '7458' + '392016581234567',
+        title: '第一次做 AI 视频，播放量把我吓了一跳 #AIGC',
+        publishedAt: new Date(now - 72.4 * 3600 * 1000).toISOString(),
+        playCount: 128456,
+        playUpdatedAt: now - 4 * 60000,
+        playSource: '网页抓取',
+        diggCount: 3421,
+        commentCount: 286,
+        followerCount: 12890,
+        showDigg: true,
+        showComment: true,
+        showFans: true,
+        webAcctReady: true,
+        webLoggedIn: true,
+        webNickname: '聚源科技｜AI中转站',
+        sessionStart: now - 55 * 60000,
+        history: [
+          { t: now - 34 * 60000, play: 127890 },
+          { t: now - 24 * 60000, play: 128100 },
+          { t: now - 14 * 60000, play: 128310 },
+          { t: now - 4 * 60000, play: 128456 },
+        ],
+        status: { kind: 'ok', msg: '' },
+        nextRefreshAt: now + 6 * 60000,
+        sourceMode: 'scrape',
+        clientKey: '',
+        hasSecret: false,
+        redirectUri: '',
+        authorized: false,
+        openId: '',
+        authExpiresAt: 0,
+        authScope: '',
+      });
+      if (process.env.WIDGET_DEMO === 'expanded') {
+        expandWindow(true);
+        win.webContents.send('demo-expanded');
+      }
+      await sleep(1200);
+      const img = await win.webContents.capturePage();
+      fs.writeFileSync(shotPath, img.toPNG());
+      app.quit();
+    });
+    return;
+  }
+
+  if (cfg.videoId && cfg.auto) {
+    // give the window a moment to show up first
+    setTimeout(() => refreshNow(), 1500);
+  } else {
+    setStatus(cfg.videoId ? 'idle' : 'need_config', cfg.videoId ? '' : '还没填视频链接');
+  }
+});
+
+app.on('window-all-closed', () => {
+  app.quit();
+});
+
+app.on('before-quit', () => {
+  if (loginPoll) clearInterval(loginPoll);
+  if (refreshTimer) clearInterval(refreshTimer);
+});

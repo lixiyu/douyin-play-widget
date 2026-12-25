@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+  <title>抖音计时小窗</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div id="card">
+    <!-- ============ 主视图 ============ -->
+    <div id="main">
+      <header class="head">
+        <div class="brand">
+          <span class="logo"></span>
+          <span class="brand-text">抖音视频</span>
+        </div>
+        <div class="actions">
+          <button id="btn-refresh" class="icon-btn" title="立即刷新播放量" aria-label="刷新">↻</button>
+          <button id="btn-settings" class="icon-btn" title="设置" aria-label="设置">⚙</button>
+        </div>
+      </header>
+
+      <div class="hero">
+        <div class="plays">
+          <span id="play" class="play-num">—</span>
+          <span class="play-unit">次播放</span>
+        </div>
+        <div class="duration">
+          <span id="since" class="since">等待抓取发布时间…</span>
+          <span id="delta" class="delta"></span>
+        </div>
+      </div>
+
+      <div class="metrics" id="metrics">
+        <div class="metric" id="cell-digg">
+          <span id="m-digg" class="m-num">—</span>
+          <span class="m-label">点赞</span>
+        </div>
+        <div class="metric" id="cell-comment">
+          <span id="m-comment" class="m-num">—</span>
+          <span class="m-label">评论</span>
+        </div>
+        <div class="metric" id="cell-fans">
+          <span id="m-fans" class="m-num">—</span>
+          <span class="m-label">粉丝</span>
+        </div>
+      </div>
+
+      <div class="foot">
+        <span id="status-dot" class="dot"></span>
+        <span id="status-text" class="status-text">准备就绪</span>
+      </div>
+    </div>
+
+    <!-- ============ 设置面板 ============ -->
+    <div id="settings">
+      <div class="set-head">
+        <span class="set-title">设置</span>
+        <button id="btn-close-settings" class="icon-btn" aria-label="关闭">✕</button>
+      </div>
+
+      <div class="field">
+        <label for="f-url">视频链接</label>
+        <textarea id="f-url" rows="2" placeholder="粘贴视频链接，或整段分享文案"></textarea>
+        <div class="hint">发布时间和播放量都会在抓取时自动读取</div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">网页抓取</div>
+        <div class="acct-row" id="web-acct-row">
+          <span class="dot" id="web-acct-dot"></span>
+          <span id="web-acct-text" class="acct-text">检查登录状态…</span>
+        </div>
+        <div class="btn-row">
+          <button id="btn-login" class="btn btn-ghost">扫码登录抖音网页</button>
+        </div>
+        <div class="hint">用抖音 App 扫码登录创作者中心；登录态过期要重新扫</div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">展示内容</div>
+        <div class="check-row">
+          <label class="check">
+            <input id="f-show-digg" type="checkbox" />
+            <span>点赞数</span>
+          </label>
+          <label class="check">
+            <input id="f-show-comment" type="checkbox" />
+            <span>评论数</span>
+          </label>
+          <label class="check">
+            <input id="f-show-fans" type="checkbox" />
+            <span>粉丝数</span>
+          </label>
+        </div>
+        <div class="hint">不勾选的项目不会显示在小窗上（数据仍会抓取）</div>
+      </div>
+
+      <div class="field-row">
+        <label class="switch">
+          <input id="f-auto" type="checkbox" />
+          <span class="slider"></span>
+          <span class="switch-label">自动抓取</span>
+        </label>
+        <select id="f-interval" class="select">
+          <option value="5">每 5 分钟</option>
+          <option value="10">每 10 分钟</option>
+          <option value="15">每 15 分钟</option>
+          <option value="30">每 30 分钟</option>
+          <option value="60">每 60 分钟</option>
+        </select>
+      </div>
+
+      <div class="btn-row">
+        <button id="btn-save" class="btn btn-primary">保存并抓取</button>
+      </div>
+
+      <div class="set-foot">
+        <label class="check">
+          <input id="f-login-item" type="checkbox" />
+          <span>开机自动启动</span>
+        </label>
+        <button id="btn-quit" class="link-btn">退出小窗</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="renderer.js"></script>
+</body>
+</html>
