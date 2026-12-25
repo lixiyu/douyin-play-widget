@@ -368,7 +368,12 @@ async function switchAccount(uid) {
   if (id === activeUid && acctDir === targetDir) return;
   const prevCfg = cfg;
   const prevWasGuest = isGuestUid(activeUid);
-  if (activeUid && !isGuestUid(activeUid)) await saveSession(activeUid, session.fromPartition(PARTITION));
+  // 只有切到未登录模式时会清掉主分区 cookie，这时才需要按旧 activeUid 把当前登录态存下来；
+  // 其余换号场景主分区 cookie 已经由登录/切换流程换成新账号的，这里不能再按旧 activeUid 存，
+  // 否则会把新账号的 cookie 写到旧账号的 session.json 里（导致切回旧账号时判定失效）
+  if (isGuestUid(id) && activeUid && !prevWasGuest) {
+    await saveSession(activeUid, session.fromPartition(PARTITION));
+  }
   saveCfg();
   const keep = {
     bounds: appState.bounds || cfg.bounds || null,
