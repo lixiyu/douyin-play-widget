@@ -8,8 +8,12 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 
 const DATA_DIR = path.join(os.homedir(), '.douyin-widget');
-const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+const LEGACY_CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+const STATE_PATH = path.join(DATA_DIR, 'state.json');
+const ACCOUNTS_DIR = path.join(DATA_DIR, 'accounts');
 const PARTITION = 'persist:douyin';
+// 扫码登录用独立临时会话：扫成功前不影响当前账号，中途关窗也不掉登录
+const LOGIN_PARTITION = 'persist:douyin-login';
 // 默认 UA 带 Electron 会被创作者中心当成不支持的浏览器，必须伪装成 Chrome
 const UA =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
@@ -74,9 +78,9 @@ const LEGACY_SECRET_KEYS = [
   'authAt',
 ];
 
-function loadCfg() {
+function loadCfgFrom(p) {
   try {
-    const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
     const merged = { ...DEFAULT_CFG, ...raw };
     for (const k of LEGACY_SECRET_KEYS) delete merged[k];
     // 官方接口入口已从界面隐藏：旧配置里的 auto/official 也一律按网页抓取运行
@@ -89,14 +93,65 @@ function loadCfg() {
 
 function saveCfg() {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(CONFIG_PATH, JSON.stringify(cfg, null, 2));
+    fs.mkdirSync(acctDir, { recursive: true });
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
   } catch (e) {
     console.error('saveCfg failed', e);
   }
+  persistGlobalPrefs();
 }
 
-let cfg = loadCfg();
+let cfg = { ...DEFAULT_CFG };
+let activeUid = '';
+let acctDir = DATA_DIR;
+let cfgPath = LEGACY_CONFIG_PATH;
+let appState = { activeUid: '', bounds: null, openAtLogin: false };
+
+function readAppState() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+    return {
+      activeUid: sanitizeUid(raw.activeUid),
+      bounds: raw.bounds || null,
+      openAtLogin: !!raw.openAtLogin,
+    };
+  } catch {
+    return { activeUid: '', bounds: null, openAtLogin: false };
+  }
+}
+
+// state.json 存全局的东西：当前激活账号 + 窗口位置/开机自启（跨账号共用）
+function persistGlobalPrefs() {
+  try {
+    appState.activeUid = activeUid;
+    if (cfg && cfg.bounds) appState.bounds = cfg.bounds;
+    if (cfg) appState.openAtLogin = !!cfg.openAtLogin;
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(STATE_PATH, JSON.stringify(appState, null, 2));
+  } catch {}
+}
+
+function sanitizeUid(uid) {
+  return String(uid || '').replace(/[^0-9A-Za-z_-]/g, '');
+}
+
+function initStorage() {
+  appState = readAppState();
+  const uid = sanitizeUid(appState.activeUid);
+  if (uid) {
+    activeUid = uid;
+    acctDir = path.join(ACCOUNTS_DIR, uid);
+    cfgPath = path.join(acctDir, 'config.json');
+  } else {
+    activeUid = '';
+    acctDir = DATA_DIR;
+    cfgPath = LEGACY_CONFIG_PATH;
+  }
+  cfg = loadCfgFrom(cfgPath);
+  if (appState.bounds && Number.isFinite(appState.bounds.x)) cfg.bounds = appState.bounds;
+  cfg.openAtLogin = !!appState.openAtLogin;
+}
+initStorage();
 let win = null;
 let loginWin = null;
 let fetching = false;
@@ -106,7 +161,7 @@ let nextRefreshAt = 0;
 let status = { kind: 'idle', msg: '' };
 let lastLog = [];
 // 网页抓取的登录账号（用于设置面板显示“已登录：昵称”）
-let webAcct = { loggedIn: false, nickname: '' };
+let webAcct = { loggedIn: false, nickname: '', uid: '' };
 let webAcctReady = false;
 
 // ---------------------------------------------------------------- helpers
@@ -165,19 +220,19 @@ function pushState() {
 
 function writeLog(lines) {
   try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(path.join(DATA_DIR, 'last-fetch.log'), lines.join('\n'));
+    fs.mkdirSync(acctDir, { recursive: true });
+    fs.writeFileSync(path.join(acctDir, 'last-fetch.log'), lines.join('\n'));
   } catch {}
 }
 
 // 抓取历史：一行一条摘要，追加写；超过 200KB 自动裁掉前半段（仍保留上千条）
-const HISTORY_LOG = path.join(DATA_DIR, 'fetch-history.log');
+// 日志跟着账号目录走：accounts/<uid>/fetch-history.log
 const APP_LOG = path.join(DATA_DIR, 'app.log');
 const HISTORY_MAX = 200 * 1024;
 const APP_MAX = 50 * 1024;
 
 function logHistory(line) {
-  appendCapped(HISTORY_LOG, `${new Date().toISOString()} ${line}`, HISTORY_MAX);
+  appendCapped(path.join(acctDir, 'fetch-history.log'), `${new Date().toISOString()} ${line}`, HISTORY_MAX);
 }
 
 function logApp(line) {
@@ -212,10 +267,10 @@ async function resolveShortLink(input) {
 
 // ---------------------------------------------------------------- login
 
-async function hasLogin() {
-  const ses = session.fromPartition(PARTITION);
+async function hasLogin(ses) {
+  const s = ses || session.fromPartition(PARTITION);
   try {
-    const cs = await ses.cookies.get({});
+    const cs = await s.cookies.get({});
     const names = new Set(['sessionid', 'sessionid_ss', 'sid_tt']);
     return cs.some((c) => names.has(c.name) && /(^|\.)douyin\.com$/.test(String(c.domain || '').replace(/^\./, '.')));
   } catch {
@@ -223,18 +278,105 @@ async function hasLogin() {
   }
 }
 
+// 取登录账号信息（uid + 昵称），同 session 自动带 cookie
+async function fetchWebUserInfo(ses) {
+  const s = ses || session.fromPartition(PARTITION);
+  try {
+    const res = await s.fetch('https://creator.douyin.com/web/api/media/user/info/', {
+      method: 'GET',
+      headers: { accept: 'application/json', referer: 'https://creator.douyin.com/', 'User-Agent': UA },
+    });
+    if (!res.ok) return null;
+    const j = await res.json();
+    const u = (j && j.user) || j || {};
+    const nick = u.nickname || u.nick_name || u.screen_name || '';
+    const uid = u.uid != null ? String(u.uid) : '';
+    if (!nick && !uid) return null;
+    return { uid, nickname: typeof nick === 'string' ? nick : '' };
+  } catch {
+    return null;
+  }
+}
+
+// 把旧版单文件配置搬到 accounts/<uid>/（首次拿到 uid 时迁移一次）
+function migrateLegacyToAccount(uid) {
+  const id = sanitizeUid(uid);
+  if (!id) return;
+  const dir = path.join(ACCOUNTS_DIR, id);
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    if (cfgPath === LEGACY_CONFIG_PATH && fs.existsSync(LEGACY_CONFIG_PATH)) {
+      fs.renameSync(LEGACY_CONFIG_PATH, path.join(dir, 'config.json'));
+    }
+    for (const f of ['last-fetch.log', 'fetch-history.log']) {
+      const old = path.join(DATA_DIR, f);
+      if (fs.existsSync(old) && !fs.existsSync(path.join(dir, f))) fs.renameSync(old, path.join(dir, f));
+    }
+  } catch {}
+  activeUid = id;
+  acctDir = dir;
+  cfgPath = path.join(dir, 'config.json');
+  logApp(`migrate legacy config -> accounts/${id}`);
+  persistGlobalPrefs();
+  saveCfg();
+}
+
+// 切换账号数据目录：旧账号配置留在自己的文件夹里，新账号没有配置就新建一份
+function switchAccount(uid) {
+  const id = sanitizeUid(uid);
+  if (!id) return;
+  const targetDir = path.join(ACCOUNTS_DIR, id);
+  if (id === activeUid && acctDir === targetDir) return;
+  saveCfg();
+  const keep = {
+    bounds: appState.bounds || cfg.bounds || null,
+    openAtLogin: !!cfg.openAtLogin,
+    showDigg: cfg.showDigg,
+    showComment: cfg.showComment,
+    showFans: cfg.showFans,
+    auto: cfg.auto,
+    refreshMinutes: cfg.refreshMinutes,
+  };
+  activeUid = id;
+  acctDir = targetDir;
+  cfgPath = path.join(acctDir, 'config.json');
+  const existed = fs.existsSync(cfgPath);
+  cfg = loadCfgFrom(cfgPath);
+  if (!existed) {
+    cfg.showDigg = keep.showDigg;
+    cfg.showComment = keep.showComment;
+    cfg.showFans = keep.showFans;
+    cfg.auto = keep.auto;
+    cfg.refreshMinutes = keep.refreshMinutes;
+  }
+  cfg.bounds = keep.bounds;
+  cfg.openAtLogin = keep.openAtLogin;
+  appState.activeUid = id;
+  persistGlobalPrefs();
+  saveCfg();
+  logApp(`account switch uid=${id} existed=${existed}`);
+  scheduleRefresh();
+  pushState();
+}
+
 async function openLoginWindow() {
   if (loginWin && !loginWin.isDestroyed()) {
     loginWin.focus();
     return;
   }
+  const loginSes = session.fromPartition(LOGIN_PARTITION);
+  try {
+    await loginSes.clearStorageData({
+      storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers', 'websql'],
+    });
+  } catch {}
   loginWin = new BrowserWindow({
-    width: 500,
-    height: 720,
+    width: 1020,
+    height: 760,
     title: '登录抖音（完成后自动关闭）',
     alwaysOnTop: true,
     webPreferences: {
-      partition: PARTITION,
+      partition: LOGIN_PARTITION,
       contextIsolation: true,
     },
   });
@@ -242,6 +384,12 @@ async function openLoginWindow() {
   loginWin.on('closed', () => {
     loginWin = null;
     stopLoginPoll();
+    // 没扫成功就关窗：清掉临时登录态，当前账号不受影响
+    try {
+      loginSes.clearStorageData({
+        storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers', 'websql'],
+      });
+    } catch {}
   });
   startLoginPoll();
 }
@@ -255,46 +403,124 @@ function stopLoginPoll() {
 
 function startLoginPoll() {
   stopLoginPoll();
+  let busy = false;
   loginPoll = setInterval(async () => {
-    if (await hasLogin()) {
-      stopLoginPoll();
-      if (loginWin && !loginWin.isDestroyed()) loginWin.close();
-      setStatus('fetching', '登录成功，正在抓取播放量…');
-      refreshWebAccount();
-      refreshNow();
+    if (busy) return;
+    busy = true;
+    try {
+      const loginSes = session.fromPartition(LOGIN_PARTITION);
+      if (await hasLogin(loginSes)) {
+        stopLoginPoll();
+        await finishTempLogin(loginSes);
+      }
+    } catch (e) {
+      logApp(`login poll error ${String((e && e.message) || e)}`);
+    } finally {
+      busy = false;
     }
   }, 1500);
 }
 
-// 用创作者中心的用户信息接口取昵称（同 session 自动带 cookie）
-async function fetchWebNickname() {
-  const ses = session.fromPartition(PARTITION);
-  try {
-    const res = await ses.fetch('https://creator.douyin.com/web/api/media/user/info/', {
-      method: 'GET',
-      headers: { accept: 'application/json', referer: 'https://creator.douyin.com/' },
-    });
-    if (!res.ok) return '';
-    const j = await res.json();
-    const u = (j && j.user) || j || {};
-    const nick = u.nickname || u.nick_name || u.screen_name || '';
-    return typeof nick === 'string' ? nick : '';
-  } catch {
-    return '';
+// 临时分区扫码成功：取账号信息 → 把 cookie 搬到主分区 → 切换账号目录 → 刷新
+async function finishTempLogin(loginSes) {
+  let info = null;
+  for (let i = 0; i < 6 && !info; i++) {
+    info = await fetchWebUserInfo(loginSes);
+    if (!info) await sleep(700);
   }
+  let copied = 0;
+  try {
+    const mainSes = session.fromPartition(PARTITION);
+    const tempCookies = (await loginSes.cookies.get({})).filter((c) =>
+      /(^|\.)douyin\.com$/.test(String(c.domain || '').replace(/^\./, '.'))
+    );
+    if (tempCookies.length) {
+      try {
+        await mainSes.clearStorageData({ storages: ['cookies'] });
+      } catch {}
+      for (const c of tempCookies) {
+        const host = String(c.domain || '').replace(/^\./, '');
+        const url = `${c.secure ? 'https' : 'http'}://${host}${c.path || '/'}`;
+        const details = {
+          url,
+          name: c.name,
+          value: c.value,
+          domain: c.domain,
+          path: c.path || '/',
+          secure: !!c.secure,
+          httpOnly: !!c.httpOnly,
+        };
+        if (!c.session && c.expirationDate) details.expirationDate = c.expirationDate;
+        try {
+          await mainSes.cookies.set(details);
+          copied++;
+        } catch {}
+      }
+    }
+  } catch (e) {
+    logApp(`cookie copy error ${String((e && e.message) || e)}`);
+  }
+  const winRef = loginWin;
+  if (winRef && !winRef.isDestroyed()) winRef.close();
+  try {
+    await loginSes.clearStorageData({
+      storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers', 'websql'],
+    });
+  } catch {}
+  logApp(`login ok uid=${info && info.uid ? info.uid : '?'} cookies=${copied}`);
+  if (info && info.uid) {
+    await onLoggedInAccount(info);
+  } else {
+    await refreshWebAccount({ force: true });
+  }
+  scheduleRefresh();
+  refreshNow();
 }
 
-async function refreshWebAccount() {
+// 已登录账号与当前数据目录对齐：首次迁移 / 换号切换 / 同号刷新昵称
+async function onLoggedInAccount(info) {
+  const uid = sanitizeUid(info && info.uid);
+  const nick = (info && info.nickname) || '';
+  if (!uid) {
+    webAcct = { loggedIn: true, nickname: nick || webAcct.nickname, uid: webAcct.uid || '' };
+    webAcctReady = true;
+    pushState();
+    return;
+  }
+  const isLegacy = !activeUid && cfgPath === LEGACY_CONFIG_PATH && fs.existsSync(LEGACY_CONFIG_PATH);
+  if (isLegacy) {
+    migrateLegacyToAccount(uid);
+  } else if (uid !== activeUid) {
+    switchAccount(uid);
+  }
+  webAcct = { loggedIn: true, nickname: nick, uid };
+  webAcctReady = true;
+  pushState();
+}
+
+async function refreshWebAccount(opts = {}) {
+  const force = !!opts.force;
+  const ses = session.fromPartition(PARTITION);
   let logged = false;
   try {
-    logged = await hasLogin();
+    logged = await hasLogin(ses);
   } catch {}
-  let nickname = logged ? webAcct.nickname : '';
-  if (logged && !nickname) nickname = await fetchWebNickname();
-  const changed = !webAcctReady || logged !== webAcct.loggedIn || nickname !== webAcct.nickname;
-  webAcct = { loggedIn: logged, nickname };
+  if (!logged) {
+    webAcct = { loggedIn: false, nickname: '', uid: '' };
+    webAcctReady = true;
+    pushState();
+    return webAcct;
+  }
+  if (force || !webAcct.loggedIn || !webAcct.uid || !webAcct.nickname) {
+    const info = await fetchWebUserInfo(ses);
+    if (info && info.uid) {
+      await onLoggedInAccount(info);
+      return webAcct;
+    }
+  }
+  webAcct = { loggedIn: true, nickname: webAcct.nickname || '', uid: webAcct.uid || '' };
   webAcctReady = true;
-  if (changed) pushState();
+  pushState();
   return webAcct;
 }
 
@@ -1274,6 +1500,30 @@ ipcMain.handle('refresh', async () => {
 ipcMain.handle('login', async () => {
   openLoginWindow();
   return true;
+});
+
+// 退出登录 / 清理软件运行时的登录信息（cookie 等），账号数据文件夹保留
+ipcMain.handle('logout', async () => {
+  stopLoginPoll();
+  if (loginWin && !loginWin.isDestroyed()) loginWin.close();
+  const ses = session.fromPartition(PARTITION);
+  try {
+    await ses.clearStorageData({
+      storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers', 'websql'],
+    });
+  } catch {}
+  const loginSes = session.fromPartition(LOGIN_PARTITION);
+  try {
+    await loginSes.clearStorageData({
+      storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers', 'websql'],
+    });
+  } catch {}
+  webAcct = { loggedIn: false, nickname: '', uid: '' };
+  webAcctReady = true;
+  logApp('logout');
+  if (cfg.videoId) setStatus('need_login', '已退出登录，点设置扫码登录');
+  else pushState();
+  return publicState();
 });
 
 ipcMain.handle('set-auto', (_e, b) => {

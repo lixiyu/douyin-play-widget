@@ -29,6 +29,7 @@ const el = {
   fLoginItem: $('f-login-item'),
   btnSave: $('btn-save'),
   btnLogin: $('btn-login'),
+  btnLogout: $('btn-logout'),
   webAcctRow: $('web-acct-row'),
   webAcctDot: $('web-acct-dot'),
   webAcctText: $('web-acct-text'),
@@ -198,12 +199,14 @@ function renderWebAcct() {
     el.webAcctText.textContent = state.webNickname ? `已登录：${state.webNickname}` : '已登录抖音网页';
     el.webAcctRow.classList.add('online');
     el.webAcctDot.className = 'dot ok';
-    el.btnLogin.textContent = '重新扫码登录';
+    el.btnLogin.textContent = '重新扫码登录 / 切换账号';
+    el.btnLogout.disabled = false;
   } else {
     el.webAcctText.textContent = '未登录';
     el.webAcctRow.classList.remove('online');
     el.webAcctDot.className = 'dot need_login';
     el.btnLogin.textContent = '扫码登录抖音网页';
+    el.btnLogout.disabled = true;
   }
 }
 
@@ -324,6 +327,15 @@ el.fLoginItem.addEventListener('change', async () => {
 
 el.btnLogin.addEventListener('click', () => {
   window.widget.login();
+});
+
+el.btnLogout.addEventListener('click', async () => {
+  if (!window.confirm('退出当前抖音登录？\n小窗会停止抓取，已保存的账号数据仍保留；重新扫码可登录其他账号。')) return;
+  const st = await window.widget.logout();
+  if (st) {
+    state = st;
+    renderAll();
+  }
 });
 
 el.btnQuit.addEventListener('click', () => {

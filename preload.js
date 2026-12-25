@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('widget', {
   setManualPlay: (n) => ipcRenderer.invoke('manual-play', n),
   refresh: () => ipcRenderer.invoke('refresh'),
   login: () => ipcRenderer.invoke('login'),
+  logout: () => ipcRenderer.invoke('logout'),
   setAuto: (b) => ipcRenderer.invoke('set-auto', b),
   setMetrics: (m) => ipcRenderer.invoke('set-metrics', m),
   setIntervalMin: (m) => ipcRenderer.invoke('set-interval', m),
