@@ -2187,7 +2187,7 @@ app.whenReady().then(async () => {
         showFans: true,
         webAcctReady: true,
         webLoggedIn: true,
-        webNickname: '聚源科技｜AI中转站',
+        webNickname: '示例账号',
         sessionStart: now - 55 * 60000,
         history: [
           { t: now - 34 * 60000, play: 127890 },
