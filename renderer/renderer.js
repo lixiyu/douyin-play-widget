@@ -199,13 +199,13 @@ function renderWebAcct() {
     el.webAcctText.textContent = state.webNickname ? `已登录：${state.webNickname}` : '已登录抖音网页';
     el.webAcctRow.classList.add('online');
     el.webAcctDot.className = 'dot ok';
-    el.btnLogin.textContent = '重新扫码登录 / 切换账号';
+    el.btnLogin.textContent = '切换账号';
     el.btnLogout.disabled = false;
   } else {
     el.webAcctText.textContent = '未登录';
     el.webAcctRow.classList.remove('online');
     el.webAcctDot.className = 'dot need_login';
-    el.btnLogin.textContent = '扫码登录抖音网页';
+    el.btnLogin.textContent = '扫码登录';
     el.btnLogout.disabled = true;
   }
 }
