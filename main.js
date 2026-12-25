@@ -948,6 +948,11 @@ async function fetchPublicDetail(videoId, waitMs) {
     ]);
     try {
       dbg.attach('1.3');
+      // 同一个账号分区里页面资源可能命中缓存，缓存响应不会触发 Fetch 域拦截（bodies=0 白等超时）
+      try {
+        await dbg.sendCommand('Network.enable');
+        await dbg.sendCommand('Network.setCacheDisabled', { cacheDisabled: true });
+      } catch {}
       const release = async (requestId) => {
         try {
           await dbg.sendCommand('Fetch.continueResponse', { requestId });
@@ -1640,12 +1645,22 @@ async function refreshScrape() {
     const myUid = webAcct.loggedIn ? sanitizeUid(webAcct.uid) : '';
 
     // 1) 公开视频详情：所有视频都能读到作者 uid、发布时间、公开互动数据
-    const detail = await fetchPublicDetail(cfg.videoId, 12000);
+    // 已知是自己作品（上次已判定 ownerType=self 且作者是当前账号）时先跳过：
+    // 创作者中心更可靠也更快（1~2 秒）；公开页登录后常常抓不到详情接口，白等 12 秒
+    const knownSelf =
+      !!myUid && cfg.ownerType === 'self' && (!cfg.authorUid || sanitizeUid(cfg.authorUid) === myUid);
+    let detail = null;
+    if (knownSelf) {
+      lastLog.push('== known self → skip public detail first, go creator');
+    } else {
+      detail = await fetchPublicDetail(cfg.videoId, 12000);
+    }
     if (detail) {
       createTime = detail.createTime;
       title = detail.title;
     }
     const authorUid = detail && detail.authorUid ? sanitizeUid(detail.authorUid) : '';
+    if (knownSelf) ownerType = 'self';
     if (!myUid) {
       // 未登录模式：只读公开数据，不碰创作者中心
       if (detail) {
