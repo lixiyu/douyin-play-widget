@@ -11,6 +11,9 @@ const DATA_DIR = path.join(os.homedir(), '.douyin-widget');
 const LEGACY_CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 const STATE_PATH = path.join(DATA_DIR, 'state.json');
 const ACCOUNTS_DIR = path.join(DATA_DIR, 'accounts');
+// 未登录模式专用的账号目录：不登录也能抓公开数据，数据和登录账号分开存
+const GUEST_UID = 'guest';
+const isGuestUid = (uid) => sanitizeUid(uid) === GUEST_UID;
 const PARTITION = 'persist:douyin';
 // 扫码登录用独立临时会话：扫成功前不影响当前账号，中途关窗也不掉登录
 const LOGIN_PARTITION = 'persist:douyin-login';
@@ -150,10 +153,16 @@ function initStorage() {
     activeUid = uid;
     acctDir = path.join(ACCOUNTS_DIR, uid);
     cfgPath = path.join(acctDir, 'config.json');
-  } else {
+  } else if (fs.existsSync(LEGACY_CONFIG_PATH)) {
+    // 旧版单文件配置：保留原路径，首次登录识别出账号后再迁移
     activeUid = '';
     acctDir = DATA_DIR;
     cfgPath = LEGACY_CONFIG_PATH;
+  } else {
+    // 未登录模式：单独的 guest 目录
+    activeUid = GUEST_UID;
+    acctDir = path.join(ACCOUNTS_DIR, GUEST_UID);
+    cfgPath = path.join(acctDir, 'config.json');
   }
   cfg = loadCfgFrom(cfgPath);
   if (appState.bounds && Number.isFinite(appState.bounds.x)) cfg.bounds = appState.bounds;
@@ -334,12 +343,32 @@ function migrateLegacyToAccount(uid) {
 }
 
 // 切换账号数据目录：旧账号配置留在自己的文件夹里，新账号没有配置就新建一份
-function switchAccount(uid) {
+// 切到 guest（未登录模式）时会清掉运行时登录态，但各账号的 session.json 保留，切回免扫码
+const VIDEO_CARRY_KEYS = [
+  'videoUrl',
+  'videoId',
+  'title',
+  'publishedAt',
+  'playCount',
+  'playUpdatedAt',
+  'playSource',
+  'diggCount',
+  'commentCount',
+  'followerCount',
+  'collectCount',
+  'shareCount',
+  'ownerType',
+  'authorUid',
+  'playVisible',
+];
+async function switchAccount(uid) {
   const id = sanitizeUid(uid);
   if (!id) return;
   const targetDir = path.join(ACCOUNTS_DIR, id);
   if (id === activeUid && acctDir === targetDir) return;
-  if (activeUid) saveSession(activeUid, session.fromPartition(PARTITION));
+  const prevCfg = cfg;
+  const prevWasGuest = isGuestUid(activeUid);
+  if (activeUid && !isGuestUid(activeUid)) await saveSession(activeUid, session.fromPartition(PARTITION));
   saveCfg();
   const keep = {
     bounds: appState.bounds || cfg.bounds || null,
@@ -353,6 +382,15 @@ function switchAccount(uid) {
   activeUid = id;
   acctDir = targetDir;
   cfgPath = path.join(acctDir, 'config.json');
+  if (isGuestUid(id)) {
+    try {
+      await session.fromPartition(PARTITION).clearStorageData({
+        storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers', 'websql'],
+      });
+    } catch {}
+    webAcct = { loggedIn: false, nickname: '', uid: '' };
+    webAcctReady = true;
+  }
   const existed = fs.existsSync(cfgPath);
   cfg = loadCfgFrom(cfgPath);
   if (!existed) {
@@ -362,12 +400,17 @@ function switchAccount(uid) {
     cfg.auto = keep.auto;
     cfg.refreshMinutes = keep.refreshMinutes;
   }
+  // 从「未登录模式」登录账号：新账号还没设视频的话，把未登录时看的视频带过去
+  if (prevWasGuest && prevCfg.videoId && !cfg.videoId) {
+    for (const k of VIDEO_CARRY_KEYS) cfg[k] = prevCfg[k];
+    cfg.history = Array.isArray(prevCfg.history) ? prevCfg.history.slice(-80) : [];
+  }
   cfg.bounds = keep.bounds;
   cfg.openAtLogin = keep.openAtLogin;
   appState.activeUid = id;
   persistGlobalPrefs();
   saveCfg();
-  logApp(`account switch uid=${id} existed=${existed}`);
+  logApp(`account switch uid=${id} existed=${existed} guest=${isGuestUid(id)}`);
   scheduleRefresh();
   pushState();
 }
@@ -415,7 +458,7 @@ async function applyCookies(ses, cookies) {
 // 把某个会话里的抖音 cookie 存到对应账号目录；没有核心登录 cookie 就不写
 async function saveSession(uid, ses) {
   const id = sanitizeUid(uid);
-  if (!id) return false;
+  if (!id || isGuestUid(id)) return false;
   try {
     const s = ses || session.fromPartition(PARTITION);
     const cookies = (await s.cookies.get({})).filter(isDouyinCookie).map(slimCookie);
@@ -448,7 +491,7 @@ function loadSession(uid) {
   }
 }
 
-// 设置面板「切换账号」列表：扫过的账号都在，按「当前 > 记住登录态」排序
+// 设置面板「切换账号」列表：扫过的账号 + 未登录模式（guest），按「当前 > 记住登录态」排序
 function listKnownAccounts() {
   const out = [];
   let names = [];
@@ -457,7 +500,7 @@ function listKnownAccounts() {
   } catch {}
   for (const name of names) {
     const uid = sanitizeUid(name);
-    if (!uid || uid !== name) continue;
+    if (!uid || uid !== name || isGuestUid(uid)) continue;
     const dir = path.join(ACCOUNTS_DIR, uid);
     try {
       if (!fs.statSync(dir).isDirectory()) continue;
@@ -476,6 +519,16 @@ function listKnownAccounts() {
     });
   }
   out.sort((a, b) => Number(b.active) - Number(a.active) || Number(b.hasSession) - Number(a.hasSession));
+  // 未登录模式始终在列表里；没在用时排在最后
+  out.push({
+    uid: GUEST_UID,
+    nickname: '未登录（公开数据）',
+    guest: true,
+    hasSession: false,
+    savedAt: '',
+    active: activeUid === GUEST_UID,
+  });
+  out.sort((a, b) => Number(b.active) - Number(a.active));
   return out;
 }
 
@@ -484,6 +537,12 @@ async function switchToAccount(rawUid) {
   const uid = sanitizeUid(rawUid);
   if (!uid) return { ok: false, error: 'bad uid' };
   const mainSes = session.fromPartition(PARTITION);
+  if (isGuestUid(uid)) {
+    await switchAccount(uid);
+    scheduleRefresh();
+    refreshNow();
+    return { ok: true };
+  }
   if (uid === activeUid && (await hasLogin(mainSes))) {
     webAcctReady = true;
     pushState();
@@ -645,9 +704,9 @@ async function onLoggedInAccount(info) {
   }
   const isLegacy = !activeUid && cfgPath === LEGACY_CONFIG_PATH && fs.existsSync(LEGACY_CONFIG_PATH);
   if (isLegacy) {
-    migrateLegacyToAccount(uid);
+    await migrateLegacyToAccount(uid);
   } else if (uid !== activeUid) {
-    switchAccount(uid);
+    await switchAccount(uid);
   }
   webAcct = { loggedIn: true, nickname: nick, uid };
   webAcctReady = true;
@@ -1532,17 +1591,20 @@ async function refreshOfficial() {
 }
 
 async function refreshScrape() {
-  if (!(await hasLogin())) {
-    setStatus('need_login', '未登录抖音，点设置扫码登录');
-    return { ok: false, needLogin: true };
-  }
-
   fetching = true;
   lastLog = [];
   const t0 = Date.now();
   let errMsg = '';
   setStatus('fetching', '正在抓取…');
   await refreshWebAccount();
+
+  // 登录态失效但当前还在某个账号目录：切回未登录模式（guest），改用公开数据继续
+  if (!webAcct.loggedIn && activeUid && !isGuestUid(activeUid)) {
+    logApp(`session expired → switch to guest (was ${activeUid})`);
+    fetching = false;
+    await switchAccount(GUEST_UID);
+    return refreshNow();
+  }
 
   let play = null;
   let createTime = null;
@@ -1553,11 +1615,11 @@ async function refreshScrape() {
   let needLoginHits = 0;
   let externalDetailFailed = false;
   try {
-    // 先确认登录账号 uid，用来判断作品归属
-    if (!webAcct.loggedIn || !webAcct.uid) {
-      await refreshWebAccount({ force: true });
+    // 已登录时用账号 uid 判断作品归属；未登录时只能走公开数据
+    if (!webAcct.loggedIn) {
+      webAcct = { loggedIn: false, nickname: '', uid: '' };
     }
-    const myUid = sanitizeUid(webAcct.uid);
+    const myUid = webAcct.loggedIn ? sanitizeUid(webAcct.uid) : '';
 
     // 1) 公开视频详情：所有视频都能读到作者 uid、发布时间、公开互动数据
     const detail = await fetchPublicDetail(cfg.videoId, 12000);
@@ -1566,21 +1628,43 @@ async function refreshScrape() {
       title = detail.title;
     }
     const authorUid = detail && detail.authorUid ? sanitizeUid(detail.authorUid) : '';
-    if (authorUid && myUid) ownerType = authorUid === myUid ? 'self' : 'other';
+    if (!myUid) {
+      // 未登录模式：只读公开数据，不碰创作者中心
+      if (detail) {
+        ownerType = 'other';
+        extra = {
+          ownerType: 'other',
+          authorUid,
+          digg: detail.digg,
+          comment: detail.comment,
+          collect: detail.collect,
+          share: detail.share,
+        };
+        source = 'https://www.douyin.com/video/' + cfg.videoId;
+        lastLog.push('== not logged in → public data only (author=' + (authorUid || '?') + ')');
+      } else {
+        externalDetailFailed = true;
+        lastLog.push('== not logged in and public detail not found');
+      }
+    } else if (authorUid) {
+      ownerType = authorUid === myUid ? 'self' : 'other';
+    }
 
     if (ownerType === 'other') {
-      // 他人作品：只用公开数据，不调创作者中心
-      lastLog.push('== owner=other author=' + authorUid + ' (myUid=' + myUid + ')');
-      extra = {
-        ownerType: 'other',
-        authorUid,
-        digg: detail.digg,
-        comment: detail.comment,
-        collect: detail.collect,
-        share: detail.share,
-      };
-      source = 'https://www.douyin.com/video/' + cfg.videoId;
-    } else {
+      // 他人作品（或未登录只看公开数据）：只用公开数据，不调创作者中心
+      lastLog.push('== owner=other author=' + authorUid + ' (myUid=' + (myUid || '未登录') + ')');
+      if (!extra) {
+        extra = {
+          ownerType: 'other',
+          authorUid,
+          digg: detail.digg,
+          comment: detail.comment,
+          collect: detail.collect,
+          share: detail.share,
+        };
+      }
+      if (!source) source = 'https://www.douyin.com/video/' + cfg.videoId;
+    } else if (myUid) {
       // 自己的作品（或归属未知先按自己试）：创作者中心作品列表拿播放量等
       if (ownerType !== 'self') {
         lastLog.push('== owner unknown (myUid=' + (myUid || '?') + ' author=' + (authorUid || '?') + ') → try creator');
@@ -1730,7 +1814,7 @@ async function refreshScrape() {
     logHistory(`scrape fail ${cost}ms owner=${ownerType || '?'} needLogin=${needLoginHits >= 1}${errMsg ? ' error=' + errMsg.slice(0, 160) : ''}`);
   }
 
-  if (ok && activeUid) await saveSession(activeUid);
+  if (ok && activeUid && !isGuestUid(activeUid) && webAcct.loggedIn) await saveSession(activeUid);
   if (ok) {
     setStatus('ok', '');
   } else if (needLoginHits >= 1) {
@@ -1944,8 +2028,15 @@ ipcMain.handle('logout', async () => {
   webAcct = { loggedIn: false, nickname: '', uid: '' };
   webAcctReady = true;
   logApp(`logout clearedSessions=${clearedSessions}`);
-  if (cfg.videoId) setStatus('need_login', '已退出登录，点设置扫码登录');
-  else pushState();
+  // 退出登录后进入未登录模式（guest 目录），未登录也能继续抓公开数据
+  await switchAccount(GUEST_UID);
+  scheduleRefresh();
+  if (cfg.videoId) {
+    if (cfg.auto) refreshNow();
+    else setStatus('idle', '');
+  } else {
+    setStatus('need_config', '还没填视频链接');
+  }
   return publicState();
 });
 
@@ -2039,12 +2130,17 @@ ipcMain.handle('open-external', (_e, url) => {
 
 app.whenReady().then(async () => {
   logApp(`start v${app.getVersion()} packaged=${app.isPackaged} argv=${process.argv.slice(1).join(' ')}`);
+  const shotPath = process.env.WIDGET_SHOT;
+  // 启动时若当前停在某个账号目录但其实没登录：切回未登录模式（guest），让未登录也能看公开数据
+  if (!shotPath && activeUid && !isGuestUid(activeUid) && !(await hasLogin())) {
+    logApp(`startup not logged in → switch to guest (was ${activeUid})`);
+    await switchAccount(GUEST_UID);
+  }
   createWindow();
   scheduleRefresh();
   refreshWebAccount();
-  if (activeUid) saveSession(activeUid);
+  if (!shotPath && activeUid && !isGuestUid(activeUid)) saveSession(activeUid);
 
-  const shotPath = process.env.WIDGET_SHOT;
   if (shotPath) {
     // headless screenshot mode for development verification
     win.webContents.once('did-finish-load', async () => {

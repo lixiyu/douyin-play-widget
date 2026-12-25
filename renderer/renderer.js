@@ -159,7 +159,9 @@ function renderStats() {
   }
   if (el.urlHint) {
     el.urlHint.textContent = other
-      ? '他人作品：显示公开的点赞、评论、收藏、分享，播放量仅作者可见'
+      ? state.webLoggedIn
+        ? '他人作品：显示公开的点赞、评论、收藏、分享，播放量仅作者可见'
+        : '未登录：只显示公开的点赞、评论、收藏、分享；登录后可看自己作品的播放量'
       : '发布时间和播放量都会在抓取时自动读取';
   }
   if (el.intervalHint) el.intervalHint.style.display = other ? '' : 'none';
@@ -239,13 +241,12 @@ function renderWebAcct() {
     el.btnLogout.disabled = false;
     if (el.acctList) el.acctList.hidden = !acctListOpen;
   } else {
-    el.webAcctText.textContent = '未登录';
+    el.webAcctText.textContent = '未登录（只看公开数据）';
     el.webAcctRow.classList.remove('online');
     el.webAcctDot.className = 'dot need_login';
-    el.btnLogin.textContent = '扫码登录';
+    el.btnLogin.textContent = '登录 / 切换';
     el.btnLogout.disabled = true;
-    acctListOpen = false;
-    if (el.acctList) el.acctList.hidden = true;
+    if (el.acctList) el.acctList.hidden = !acctListOpen;
   }
 }
 
@@ -270,8 +271,8 @@ function relistAccounts() {
     name.className = 'acct-name';
     name.textContent = a.nickname || `账号 ${String(a.uid).slice(-4)}`;
     const tag = document.createElement('span');
-    tag.className = 'acct-tag' + (a.active ? ' current' : a.hasSession ? '' : ' warn');
-    tag.textContent = a.active ? '当前' : a.hasSession ? '点按切换' : '需重新扫码';
+    tag.className = 'acct-tag' + (a.active ? ' current' : !a.guest && !a.hasSession ? ' warn' : '');
+    tag.textContent = a.active ? '当前' : a.guest ? '公开数据' : a.hasSession ? '点按切换' : '需重新扫码';
     b.append(name, tag);
     b.addEventListener('click', () => pickAccount(a));
     el.acctList.appendChild(b);
@@ -300,13 +301,13 @@ async function toggleAccountList() {
 
 async function pickAccount(a) {
   if (acctBusy) return;
-  if (a.active && state && state.webLoggedIn) {
+  if (a.active) {
     acctListOpen = false;
     relistAccounts();
     renderWebAcct();
     return;
   }
-  if (!a.hasSession) {
+  if (!a.guest && !a.hasSession) {
     window.widget.login();
     return;
   }
@@ -449,12 +450,11 @@ el.fLoginItem.addEventListener('change', async () => {
 });
 
 el.btnLogin.addEventListener('click', () => {
-  if (state && state.webLoggedIn) toggleAccountList();
-  else window.widget.login();
+  toggleAccountList();
 });
 
 el.btnLogout.addEventListener('click', async () => {
-  if (!window.confirm('退出当前抖音登录？\n会清除所有账号记住的登录态，小窗停止抓取；已保存的账号数据仍保留。')) return;
+  if (!window.confirm('退出当前抖音登录？\n会清除所有账号记住的登录态，并切到「未登录」模式（仍可看公开数据）；已保存的账号数据保留。')) return;
   const st = await window.widget.logout();
   if (st) {
     state = st;
