@@ -370,16 +370,22 @@ async function openLoginWindow() {
       storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers', 'websql'],
     });
   } catch {}
+  // 1020 宽度会裁掉登录卡片右侧，1180x820 能完整显示扫码区和验证码区
   loginWin = new BrowserWindow({
-    width: 1020,
-    height: 760,
-    title: '登录抖音（完成后自动关闭）',
+    width: 1180,
+    height: 820,
+    minWidth: 900,
+    minHeight: 640,
+    title: '扫码登录抖音创作者中心（完成后自动关闭）',
     alwaysOnTop: true,
     webPreferences: {
       partition: LOGIN_PARTITION,
       contextIsolation: true,
     },
   });
+  try {
+    loginWin.center();
+  } catch {}
   loginWin.loadURL('https://creator.douyin.com/').catch(() => {});
   loginWin.on('closed', () => {
     loginWin = null;
