@@ -57,6 +57,8 @@ const DEFAULT_CFG = {
   // 作品归属：'' 未判定 / 'self' 自己的作品 / 'other' 他人作品
   ownerType: '',
   authorUid: '',
+  // 该账号在列表里显示的昵称（登录成功后写入）
+  nickname: '',
   playVisible: true,
   showDigg: true,
   showComment: true,
@@ -337,6 +339,7 @@ function switchAccount(uid) {
   if (!id) return;
   const targetDir = path.join(ACCOUNTS_DIR, id);
   if (id === activeUid && acctDir === targetDir) return;
+  if (activeUid) saveSession(activeUid, session.fromPartition(PARTITION));
   saveCfg();
   const keep = {
     bounds: appState.bounds || cfg.bounds || null,
@@ -367,6 +370,157 @@ function switchAccount(uid) {
   logApp(`account switch uid=${id} existed=${existed}`);
   scheduleRefresh();
   pushState();
+}
+
+// ---------------------------------------------------------------- 记住每个账号的登录态
+// 登录 cookie 存在 accounts/<uid>/session.json（权限 600，仅当前系统用户可读），切换账号免扫码
+const SESSION_FILE = 'session.json';
+
+function sessionPath(uid) {
+  return path.join(ACCOUNTS_DIR, sanitizeUid(uid), SESSION_FILE);
+}
+
+function isDouyinCookie(c) {
+  return /(^|\.)douyin\.com$/.test(String((c && c.domain) || '').replace(/^\./, '.'));
+}
+
+function slimCookie(c) {
+  const o = {
+    name: c.name,
+    value: c.value,
+    domain: c.domain,
+    path: c.path || '/',
+    secure: !!c.secure,
+    httpOnly: !!c.httpOnly,
+  };
+  if (!c.session && c.expirationDate) o.expirationDate = c.expirationDate;
+  if (c.sameSite && c.sameSite !== 'unspecified') o.sameSite = c.sameSite;
+  return o;
+}
+
+async function applyCookies(ses, cookies) {
+  let n = 0;
+  for (const c of cookies || []) {
+    const host = String(c.domain || '').replace(/^\./, '');
+    if (!host) continue;
+    const url = `${c.secure ? 'https' : 'http'}://${host}${c.path || '/'}`;
+    try {
+      await ses.cookies.set({ url, ...c });
+      n++;
+    } catch {}
+  }
+  return n;
+}
+
+// 把某个会话里的抖音 cookie 存到对应账号目录；没有核心登录 cookie 就不写
+async function saveSession(uid, ses) {
+  const id = sanitizeUid(uid);
+  if (!id) return false;
+  try {
+    const s = ses || session.fromPartition(PARTITION);
+    const cookies = (await s.cookies.get({})).filter(isDouyinCookie).map(slimCookie);
+    if (!cookies.some((c) => c.name === 'sessionid' || c.name === 'sessionid_ss' || c.name === 'sid_tt')) {
+      return false;
+    }
+    const dir = path.join(ACCOUNTS_DIR, id);
+    fs.mkdirSync(dir, { recursive: true });
+    const p = path.join(dir, SESSION_FILE);
+    fs.writeFileSync(p, JSON.stringify({ uid: id, savedAt: new Date().toISOString(), cookies }, null, 2), {
+      mode: 0o600,
+    });
+    try {
+      fs.chmodSync(p, 0o600);
+    } catch {}
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function loadSession(uid) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(sessionPath(uid), 'utf8'));
+    const cookies = Array.isArray(raw.cookies) ? raw.cookies : [];
+    if (!cookies.length) return null;
+    return { savedAt: raw.savedAt || '', cookies };
+  } catch {
+    return null;
+  }
+}
+
+// 设置面板「切换账号」列表：扫过的账号都在，按「当前 > 记住登录态」排序
+function listKnownAccounts() {
+  const out = [];
+  let names = [];
+  try {
+    names = fs.readdirSync(ACCOUNTS_DIR);
+  } catch {}
+  for (const name of names) {
+    const uid = sanitizeUid(name);
+    if (!uid || uid !== name) continue;
+    const dir = path.join(ACCOUNTS_DIR, uid);
+    try {
+      if (!fs.statSync(dir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const c = loadCfgFrom(path.join(dir, 'config.json'));
+    const sess = loadSession(uid);
+    const nick = c.nickname || (uid === activeUid && webAcct.uid === uid ? webAcct.nickname : '') || '';
+    out.push({
+      uid,
+      nickname: nick,
+      hasSession: !!sess,
+      savedAt: sess ? sess.savedAt : '',
+      active: uid === activeUid,
+    });
+  }
+  out.sort((a, b) => Number(b.active) - Number(a.active) || Number(b.hasSession) - Number(a.hasSession));
+  return out;
+}
+
+// 直接切到已记住登录态的账号：先在临时内存分区验证 cookie 还有效，再替换主分区 cookie
+async function switchToAccount(rawUid) {
+  const uid = sanitizeUid(rawUid);
+  if (!uid) return { ok: false, error: 'bad uid' };
+  const mainSes = session.fromPartition(PARTITION);
+  if (uid === activeUid && (await hasLogin(mainSes))) {
+    webAcctReady = true;
+    pushState();
+    return { ok: true, already: true };
+  }
+  const saved = loadSession(uid);
+  if (!saved) return { ok: false, needScan: true };
+
+  const verifySes = session.fromPartition('douyin-verify-' + Date.now());
+  try {
+    await applyCookies(verifySes, saved.cookies);
+    const logged = await hasLogin(verifySes);
+    const info = logged ? await fetchWebUserInfo(verifySes) : null;
+    if (!info || sanitizeUid(info.uid) !== uid) {
+      logApp(`switch account uid=${uid} session expired`);
+      return { ok: false, needScan: true, expired: true };
+    }
+    if (activeUid) await saveSession(activeUid, mainSes);
+    try {
+      await mainSes.clearStorageData({
+        storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers', 'websql'],
+      });
+    } catch {}
+    const n = await applyCookies(mainSes, saved.cookies);
+    logApp(`switch account uid=${uid} cookies=${n}`);
+    await onLoggedInAccount(info);
+    scheduleRefresh();
+    refreshNow();
+    return { ok: true };
+  } catch (e) {
+    logApp(`switch account failed uid=${uid} ${String((e && e.message) || e)}`);
+    return { ok: false, error: String((e && e.message) || e) };
+  } finally {
+    try {
+      await verifySes.clearStorageData();
+    } catch {}
+  }
 }
 
 async function openLoginWindow() {
@@ -451,27 +605,12 @@ async function finishTempLogin(loginSes) {
       /(^|\.)douyin\.com$/.test(String(c.domain || '').replace(/^\./, '.'))
     );
     if (tempCookies.length) {
+      // 先把当前账号的登录态记下来，再换成新账号的
+      if (activeUid) await saveSession(activeUid, mainSes);
       try {
         await mainSes.clearStorageData({ storages: ['cookies'] });
       } catch {}
-      for (const c of tempCookies) {
-        const host = String(c.domain || '').replace(/^\./, '');
-        const url = `${c.secure ? 'https' : 'http'}://${host}${c.path || '/'}`;
-        const details = {
-          url,
-          name: c.name,
-          value: c.value,
-          domain: c.domain,
-          path: c.path || '/',
-          secure: !!c.secure,
-          httpOnly: !!c.httpOnly,
-        };
-        if (!c.session && c.expirationDate) details.expirationDate = c.expirationDate;
-        try {
-          await mainSes.cookies.set(details);
-          copied++;
-        } catch {}
-      }
+      copied = await applyCookies(mainSes, tempCookies.map(slimCookie));
     }
   } catch (e) {
     logApp(`cookie copy error ${String((e && e.message) || e)}`);
@@ -486,6 +625,7 @@ async function finishTempLogin(loginSes) {
   logApp(`login ok uid=${info && info.uid ? info.uid : '?'} cookies=${copied}`);
   if (info && info.uid) {
     await onLoggedInAccount(info);
+    await saveSession(info.uid);
   } else {
     await refreshWebAccount({ force: true });
   }
@@ -511,6 +651,10 @@ async function onLoggedInAccount(info) {
   }
   webAcct = { loggedIn: true, nickname: nick, uid };
   webAcctReady = true;
+  if (nick && cfg.nickname !== nick) {
+    cfg.nickname = nick;
+    saveCfg();
+  }
   pushState();
 }
 
@@ -1586,6 +1730,7 @@ async function refreshScrape() {
     logHistory(`scrape fail ${cost}ms owner=${ownerType || '?'} needLogin=${needLoginHits >= 1}${errMsg ? ' error=' + errMsg.slice(0, 160) : ''}`);
   }
 
+  if (ok && activeUid) await saveSession(activeUid);
   if (ok) {
     setStatus('ok', '');
   } else if (needLoginHits >= 1) {
@@ -1762,6 +1907,13 @@ ipcMain.handle('login', async () => {
   return true;
 });
 
+ipcMain.handle('list-accounts', () => listKnownAccounts());
+
+ipcMain.handle('switch-account', async (_e, uid) => {
+  const r = await switchToAccount(uid);
+  return { ...r, state: publicState(), accounts: listKnownAccounts() };
+});
+
 // 退出登录 / 清理软件运行时的登录信息（cookie 等），账号数据文件夹保留
 ipcMain.handle('logout', async () => {
   stopLoginPoll();
@@ -1778,9 +1930,20 @@ ipcMain.handle('logout', async () => {
       storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers', 'websql'],
     });
   } catch {}
+  // 退出登录同时清掉所有账号记住的登录态（账号数据文件夹保留）
+  let clearedSessions = 0;
+  try {
+    for (const name of fs.readdirSync(ACCOUNTS_DIR)) {
+      const p = sessionPath(name);
+      if (fs.existsSync(p)) {
+        fs.unlinkSync(p);
+        clearedSessions++;
+      }
+    }
+  } catch {}
   webAcct = { loggedIn: false, nickname: '', uid: '' };
   webAcctReady = true;
-  logApp('logout');
+  logApp(`logout clearedSessions=${clearedSessions}`);
   if (cfg.videoId) setStatus('need_login', '已退出登录，点设置扫码登录');
   else pushState();
   return publicState();
@@ -1879,6 +2042,7 @@ app.whenReady().then(async () => {
   createWindow();
   scheduleRefresh();
   refreshWebAccount();
+  if (activeUid) saveSession(activeUid);
 
   const shotPath = process.env.WIDGET_SHOT;
   if (shotPath) {

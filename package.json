@@ -1,7 +1,7 @@
 {
   "name": "douyin-play-widget",
   "productName": "DouyinWidget",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "private": true,
   "main": "main.js",
   "scripts": {
@@ -13,6 +13,6 @@
     "electron": "^33.0.0",
     "@electron/packager": "^18.3.3"
   },
-  "description": "抖音视频数据小窗：显示本人作品的发布时长、播放、点赞、评论、粉丝数；粘贴他人视频链接可看公开互动数据",
+  "description": "抖音视频数据小窗：显示本人作品的发布时长、播放、点赞、评论、粉丝数；粘贴他人视频链接可看公开互动数据；登录过的账号可免扫码切换",
   "license": "MIT"
 }

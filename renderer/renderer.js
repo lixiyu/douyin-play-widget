@@ -39,6 +39,7 @@ const el = {
   btnSave: $('btn-save'),
   btnLogin: $('btn-login'),
   btnLogout: $('btn-logout'),
+  acctList: $('acct-list'),
   webAcctRow: $('web-acct-row'),
   webAcctDot: $('web-acct-dot'),
   webAcctText: $('web-acct-text'),
@@ -227,6 +228,7 @@ function renderWebAcct() {
     el.webAcctText.textContent = '检查登录状态…';
     el.webAcctRow.classList.remove('online');
     el.webAcctDot.className = 'dot';
+    if (el.acctList) el.acctList.hidden = true;
     return;
   }
   if (state.webLoggedIn) {
@@ -235,12 +237,97 @@ function renderWebAcct() {
     el.webAcctDot.className = 'dot ok';
     el.btnLogin.textContent = '切换账号';
     el.btnLogout.disabled = false;
+    if (el.acctList) el.acctList.hidden = !acctListOpen;
   } else {
     el.webAcctText.textContent = '未登录';
     el.webAcctRow.classList.remove('online');
     el.webAcctDot.className = 'dot need_login';
     el.btnLogin.textContent = '扫码登录';
     el.btnLogout.disabled = true;
+    acctListOpen = false;
+    if (el.acctList) el.acctList.hidden = true;
+  }
+}
+
+// ------------------------------------------------------------ 切换账号列表
+
+let acctListOpen = false;
+let acctBusy = false;
+let knownAccounts = [];
+
+function relistAccounts() {
+  if (!el.acctList) return;
+  el.acctList.hidden = !acctListOpen;
+  if (!acctListOpen) return;
+  el.acctList.innerHTML = '';
+  el.acctList.classList.toggle('busy', acctBusy);
+  for (const a of knownAccounts) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'acct-item' + (a.active ? ' active' : '');
+    b.disabled = acctBusy;
+    const name = document.createElement('span');
+    name.className = 'acct-name';
+    name.textContent = a.nickname || `账号 ${String(a.uid).slice(-4)}`;
+    const tag = document.createElement('span');
+    tag.className = 'acct-tag' + (a.active ? ' current' : a.hasSession ? '' : ' warn');
+    tag.textContent = a.active ? '当前' : a.hasSession ? '点按切换' : '需重新扫码';
+    b.append(name, tag);
+    b.addEventListener('click', () => pickAccount(a));
+    el.acctList.appendChild(b);
+  }
+  const add = document.createElement('button');
+  add.type = 'button';
+  add.className = 'acct-item acct-item-add';
+  add.disabled = acctBusy;
+  add.textContent = '＋ 扫码登录其他账号';
+  add.addEventListener('click', () => window.widget.login());
+  el.acctList.appendChild(add);
+}
+
+async function toggleAccountList() {
+  acctListOpen = !acctListOpen;
+  if (acctListOpen) {
+    try {
+      knownAccounts = (await window.widget.listAccounts()) || [];
+    } catch {
+      knownAccounts = [];
+    }
+  }
+  relistAccounts();
+  renderWebAcct();
+}
+
+async function pickAccount(a) {
+  if (acctBusy) return;
+  if (a.active && state && state.webLoggedIn) {
+    acctListOpen = false;
+    relistAccounts();
+    renderWebAcct();
+    return;
+  }
+  if (!a.hasSession) {
+    window.widget.login();
+    return;
+  }
+  acctBusy = true;
+  relistAccounts();
+  try {
+    const res = await window.widget.switchAccount(a.uid);
+    if (res && Array.isArray(res.accounts)) knownAccounts = res.accounts;
+    if (res && res.state) {
+      state = res.state;
+      renderAll();
+    }
+    if (res && res.ok) {
+      acctListOpen = false;
+    } else if (res && res.needScan) {
+      window.widget.login();
+    }
+  } finally {
+    acctBusy = false;
+    relistAccounts();
+    renderWebAcct();
   }
 }
 
@@ -275,6 +362,8 @@ function openSettings() {
 
 function closeSettings() {
   settingsOpen = false;
+  acctListOpen = false;
+  relistAccounts();
   el.settings.classList.remove('open');
   el.main.style.visibility = 'visible';
   window.widget.resize(false);
@@ -360,11 +449,12 @@ el.fLoginItem.addEventListener('change', async () => {
 });
 
 el.btnLogin.addEventListener('click', () => {
-  window.widget.login();
+  if (state && state.webLoggedIn) toggleAccountList();
+  else window.widget.login();
 });
 
 el.btnLogout.addEventListener('click', async () => {
-  if (!window.confirm('退出当前抖音登录？\n小窗会停止抓取，已保存的账号数据仍保留；重新扫码可登录其他账号。')) return;
+  if (!window.confirm('退出当前抖音登录？\n会清除所有账号记住的登录态，小窗停止抓取；已保存的账号数据仍保留。')) return;
   const st = await window.widget.logout();
   if (st) {
     state = st;

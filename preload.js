@@ -11,6 +11,8 @@ contextBridge.exposeInMainWorld('widget', {
   refresh: () => ipcRenderer.invoke('refresh'),
   login: () => ipcRenderer.invoke('login'),
   logout: () => ipcRenderer.invoke('logout'),
+  listAccounts: () => ipcRenderer.invoke('list-accounts'),
+  switchAccount: (uid) => ipcRenderer.invoke('switch-account', uid),
   setAuto: (b) => ipcRenderer.invoke('set-auto', b),
   setMetrics: (m) => ipcRenderer.invoke('set-metrics', m),
   setIntervalMin: (m) => ipcRenderer.invoke('set-interval', m),
