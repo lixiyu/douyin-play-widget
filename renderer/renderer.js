@@ -273,9 +273,9 @@ function relistAccounts() {
     out.type = 'button';
     out.className = 'acct-logout';
     out.textContent = '退出';
-    out.title = loggedIn
-      ? `退出当前账号${cur.nickname ? '：' + cur.nickname : ''}（清除它的登录 cookie）`
-      : '当前是未登录模式，没有可退出的账号';
+  out.title = loggedIn
+    ? `退出当前账号${cur.nickname ? '：' + cur.nickname : ''}（清除这个账号的登录信息）`
+    : '当前没有登录的账号';
     out.disabled = acctBusy || !loggedIn;
     out.addEventListener('click', () => logoutCurrent(cur));
     head.append(title, out);
@@ -311,7 +311,7 @@ async function logoutCurrent(cur) {
   const name = cur.nickname || `账号 ${String(cur.uid).slice(-4)}`;
   if (
     !window.confirm(
-      `退出账号「${name}」？\n清除这个账号的登录 cookie，并从账号列表里移除；下次再用它需要重新扫码。\n其他账号不受影响，未登录也能继续看公开数据。`
+      `退出账号「${name}」？\n会清掉这个账号的登录信息，并把它从列表里移除；\n下次再用它需要重新扫码。\n其他账号不受影响。`
     )
   )
     return;
