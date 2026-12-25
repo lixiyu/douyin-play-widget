@@ -38,7 +38,7 @@ const el = {
   fLoginItem: $('f-login-item'),
   btnSave: $('btn-save'),
   btnLogin: $('btn-login'),
-  btnLogout: $('btn-logout'),
+  btnScan: $('btn-scan'),
   acctList: $('acct-list'),
   webAcctRow: $('web-acct-row'),
   webAcctDot: $('web-acct-dot'),
@@ -237,17 +237,12 @@ function renderWebAcct() {
     el.webAcctText.textContent = state.webNickname ? `已登录：${state.webNickname}` : '已登录抖音网页';
     el.webAcctRow.classList.add('online');
     el.webAcctDot.className = 'dot ok';
-    el.btnLogin.textContent = '切换账号';
-    el.btnLogout.disabled = false;
-    if (el.acctList) el.acctList.hidden = !acctListOpen;
   } else {
     el.webAcctText.textContent = '未登录（只看公开数据）';
     el.webAcctRow.classList.remove('online');
     el.webAcctDot.className = 'dot need_login';
-    el.btnLogin.textContent = '登录 / 切换';
-    el.btnLogout.disabled = true;
-    if (el.acctList) el.acctList.hidden = !acctListOpen;
   }
+  if (el.acctList) el.acctList.hidden = !acctListOpen;
 }
 
 // ------------------------------------------------------------ 切换账号列表
@@ -262,6 +257,31 @@ function relistAccounts() {
   if (!acctListOpen) return;
   el.acctList.innerHTML = '';
   el.acctList.classList.toggle('busy', acctBusy);
+
+  const cur = knownAccounts.find((a) => a.active);
+  const loggedIn = !!cur && !cur.guest;
+  const hasSaved = knownAccounts.some((a) => !a.guest);
+
+  // 列表头：退出当前账号（只清这个账号的 cookie 并把它从列表移除）
+  if (hasSaved) {
+    const head = document.createElement('div');
+    head.className = 'acct-head';
+    const title = document.createElement('span');
+    title.className = 'acct-head-title';
+    title.textContent = '已保存的账号';
+    const out = document.createElement('button');
+    out.type = 'button';
+    out.className = 'acct-logout';
+    out.textContent = '退出';
+    out.title = loggedIn
+      ? `退出当前账号${cur.nickname ? '：' + cur.nickname : ''}（清除它的登录 cookie）`
+      : '当前是未登录模式，没有可退出的账号';
+    out.disabled = acctBusy || !loggedIn;
+    out.addEventListener('click', () => logoutCurrent(cur));
+    head.append(title, out);
+    el.acctList.appendChild(head);
+  }
+
   for (const a of knownAccounts) {
     const b = document.createElement('button');
     b.type = 'button';
@@ -271,8 +291,8 @@ function relistAccounts() {
     name.className = 'acct-name';
     name.textContent = a.nickname || `账号 ${String(a.uid).slice(-4)}`;
     const tag = document.createElement('span');
-    tag.className = 'acct-tag' + (a.active ? ' current' : !a.guest && !a.hasSession ? ' warn' : '');
-    tag.textContent = a.active ? '当前' : a.guest ? '公开数据' : a.hasSession ? '点按切换' : '需重新扫码';
+    tag.className = 'acct-tag' + (a.active ? ' current' : '');
+    tag.textContent = a.active ? '当前' : a.guest ? '公开数据' : '点按切换';
     b.append(name, tag);
     b.addEventListener('click', () => pickAccount(a));
     el.acctList.appendChild(b);
@@ -284,6 +304,35 @@ function relistAccounts() {
   add.textContent = '＋ 扫码登录其他账号';
   add.addEventListener('click', () => window.widget.login());
   el.acctList.appendChild(add);
+}
+
+async function logoutCurrent(cur) {
+  if (acctBusy || !cur || cur.guest) return;
+  const name = cur.nickname || `账号 ${String(cur.uid).slice(-4)}`;
+  if (
+    !window.confirm(
+      `退出账号「${name}」？\n清除这个账号的登录 cookie，并从账号列表里移除；下次再用它需要重新扫码。\n其他账号不受影响，未登录也能继续看公开数据。`
+    )
+  )
+    return;
+  acctBusy = true;
+  relistAccounts();
+  try {
+    const st = await window.widget.logout();
+    if (st) {
+      state = st;
+      renderAll();
+    }
+    try {
+      knownAccounts = (await window.widget.listAccounts()) || [];
+    } catch {
+      knownAccounts = [];
+    }
+  } finally {
+    acctBusy = false;
+    relistAccounts();
+    renderWebAcct();
+  }
 }
 
 async function toggleAccountList() {
@@ -453,13 +502,8 @@ el.btnLogin.addEventListener('click', () => {
   toggleAccountList();
 });
 
-el.btnLogout.addEventListener('click', async () => {
-  if (!window.confirm('退出当前抖音登录？\n会清除所有账号记住的登录态，并切到「未登录」模式（仍可看公开数据）；已保存的账号数据保留。')) return;
-  const st = await window.widget.logout();
-  if (st) {
-    state = st;
-    renderAll();
-  }
+el.btnScan.addEventListener('click', () => {
+  window.widget.login();
 });
 
 el.btnQuit.addEventListener('click', () => {

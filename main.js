@@ -496,7 +496,24 @@ function loadSession(uid) {
   }
 }
 
-// 设置面板「切换账号」列表：扫过的账号 + 未登录模式（guest），按「当前 > 记住登录态」排序
+// 本地判断记住的登录态是否还在有效期内（核心 cookie 存在且未过期）；过期的顺手清掉
+function sessionLooksValid(uid) {
+  const sess = loadSession(uid);
+  if (!sess) return false;
+  const core = sess.cookies.filter((c) => c.name === 'sessionid' || c.name === 'sessionid_ss' || c.name === 'sid_tt');
+  if (!core.length) return false;
+  const now = Date.now() / 1000;
+  if (core.every((c) => c.expirationDate && Number(c.expirationDate) < now + 60)) {
+    try {
+      fs.unlinkSync(sessionPath(uid));
+    } catch {}
+    logApp(`session expired locally uid=${uid} → removed`);
+    return false;
+  }
+  return true;
+}
+
+// 设置面板「切换账号」列表：只显示登录 cookie 有效的账号 + 未登录模式（guest）
 function listKnownAccounts() {
   const out = [];
   let names = [];
@@ -512,18 +529,20 @@ function listKnownAccounts() {
     } catch {
       continue;
     }
+    // 没有有效登录 cookie 的账号不进列表（退出登录后就消失了，下次扫码才回来）
+    if (!sessionLooksValid(uid)) continue;
     const c = loadCfgFrom(path.join(dir, 'config.json'));
     const sess = loadSession(uid);
     const nick = c.nickname || (uid === activeUid && webAcct.uid === uid ? webAcct.nickname : '') || '';
     out.push({
       uid,
       nickname: nick,
-      hasSession: !!sess,
+      hasSession: true,
       savedAt: sess ? sess.savedAt : '',
       active: uid === activeUid,
     });
   }
-  out.sort((a, b) => Number(b.active) - Number(a.active) || Number(b.hasSession) - Number(a.hasSession));
+  out.sort((a, b) => Number(b.active) - Number(a.active));
   // 未登录模式始终在列表里；没在用时排在最后
   out.push({
     uid: GUEST_UID,
@@ -562,7 +581,11 @@ async function switchToAccount(rawUid) {
     const logged = await hasLogin(verifySes);
     const info = logged ? await fetchWebUserInfo(verifySes) : null;
     if (!info || sanitizeUid(info.uid) !== uid) {
-      logApp(`switch account uid=${uid} session expired`);
+      // 这份登录态已失效：清掉，让它从列表里消失，下次要重新扫码
+      try {
+        fs.unlinkSync(sessionPath(uid));
+      } catch {}
+      logApp(`switch account uid=${uid} session invalid → removed`);
       return { ok: false, needScan: true, expired: true };
     }
     if (activeUid) await saveSession(activeUid, mainSes);
@@ -2003,10 +2026,13 @@ ipcMain.handle('switch-account', async (_e, uid) => {
   return { ...r, state: publicState(), accounts: listKnownAccounts() };
 });
 
-// 退出登录 / 清理软件运行时的登录信息（cookie 等），账号数据文件夹保留
+// 退出当前账号：清掉它的主分区 cookie + 该账号的 session.json，并切到未登录模式；
+// 其他账号记住的登录态不受影响，仍留在切换列表里
 ipcMain.handle('logout', async () => {
   stopLoginPoll();
   if (loginWin && !loginWin.isDestroyed()) loginWin.close();
+  const cur = activeUid;
+  const exiting = !!cur && !isGuestUid(cur);
   const ses = session.fromPartition(PARTITION);
   try {
     await ses.clearStorageData({
@@ -2019,21 +2045,20 @@ ipcMain.handle('logout', async () => {
       storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers', 'websql'],
     });
   } catch {}
-  // 退出登录同时清掉所有账号记住的登录态（账号数据文件夹保留）
-  let clearedSessions = 0;
-  try {
-    for (const name of fs.readdirSync(ACCOUNTS_DIR)) {
-      const p = sessionPath(name);
-      if (fs.existsSync(p)) {
-        fs.unlinkSync(p);
-        clearedSessions++;
+  // 只清当前账号记住的登录态；其他账号的 session.json 保留，还能点按切换
+  let removedSession = 0;
+  if (exiting) {
+    try {
+      if (fs.existsSync(sessionPath(cur))) {
+        fs.unlinkSync(sessionPath(cur));
+        removedSession = 1;
       }
-    }
-  } catch {}
+    } catch {}
+  }
   webAcct = { loggedIn: false, nickname: '', uid: '' };
   webAcctReady = true;
-  logApp(`logout clearedSessions=${clearedSessions}`);
-  // 退出登录后进入未登录模式（guest 目录），未登录也能继续抓公开数据
+  logApp(`logout current uid=${exiting ? cur : 'guest'} removedSession=${removedSession}`);
+  // 退出后进入未登录模式（guest 目录），继续用公开数据刷新
   await switchAccount(GUEST_UID);
   scheduleRefresh();
   if (cfg.videoId) {
