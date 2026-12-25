@@ -27,6 +27,9 @@ plutil -replace CFBundleIdentifier -string local.douyin.widget Info.plist
 plutil -replace CFBundleIconFile -string icon Info.plist
 plutil -replace CFBundleName -string "抖音计时小窗" Info.plist
 plutil -replace CFBundleDisplayName -string "抖音计时小窗" Info.plist
+VERSION="$(node -p 'require(process.argv[1]).version' "$ROOT/package.json")"
+plutil -replace CFBundleShortVersionString -string "$VERSION" Info.plist
+plutil -replace CFBundleVersion -string "$VERSION" Info.plist
 
 codesign --force --deep --sign - "$APP" >/dev/null 2>&1
 echo "built: $APP"

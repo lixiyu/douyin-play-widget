@@ -35,6 +35,12 @@
 
 每个账号登录成功后，它的抖音登录 cookie 会另存一份在 `accounts/<uid>/session.json`（文件权限 600，仅当前系统用户可读）。设置面板登录区有「切换账号」（展开已保存账号列表）、「扫码登录」（登新账号）、「退出」三个按钮。账号列表只列出还留着有效 `session.json` 的账号（没有核心登录 cookie 或本地已过期的账号不会出现，过期的文件会被删除；未登录模式不占列表项），没有已保存账号时列表不展开。新账号统一用「扫码登录」。「退出」按钮：只退出当前登录的账号——清掉主分区运行时的 cookie、删除这个账号的 `session.json`，并切到「未登录」模式；这个账号随即从列表消失，下次要用它必须重新扫码，其他账号的登录态继续保留。点某个账号时，先在临时内存分区里校验 cookie 是否还有效、uid 是否一致，通过才替换主分区并切换数据目录；校验不通过（服务端已失效）也会删除这份 `session.json`、把账号从列表移除，并弹出扫码窗口重新登录。
 
+## 下载安装
+
+到 [Releases](https://github.com/lixiyu/douyin-play-widget/releases) 下载最新版 `DouyinWidget-v*-macOS-arm64.zip`（Apple 芯片 Mac），解压后把「抖音计时小窗.app」拖进「应用程序」。
+
+> 安装包为本地 ad-hoc 签名、未做 Apple 公证，首次打开若提示“无法验证开发者”，请右键点 app 图标选「打开」，或执行 `xattr -dr com.apple.quarantine "/Applications/抖音计时小窗.app"`。
+
 ## 运行与打包
 
 需要 Node.js 18+，macOS（打包脚本产出 `.app`）。
