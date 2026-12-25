@@ -24,7 +24,7 @@
       <div class="hero">
         <div class="plays">
           <span id="play" class="play-num">—</span>
-          <span class="play-unit">次播放</span>
+          <span id="play-unit" class="play-unit">次播放</span>
         </div>
         <div class="duration">
           <span id="since" class="since">等待抓取发布时间…</span>
@@ -35,15 +35,15 @@
       <div class="metrics" id="metrics">
         <div class="metric" id="cell-digg">
           <span id="m-digg" class="m-num">—</span>
-          <span class="m-label">点赞</span>
+          <span id="lbl-slot1" class="m-label">点赞</span>
         </div>
         <div class="metric" id="cell-comment">
           <span id="m-comment" class="m-num">—</span>
-          <span class="m-label">评论</span>
+          <span id="lbl-slot2" class="m-label">评论</span>
         </div>
         <div class="metric" id="cell-fans">
           <span id="m-fans" class="m-num">—</span>
-          <span class="m-label">粉丝</span>
+          <span id="lbl-slot3" class="m-label">粉丝</span>
         </div>
       </div>
 
@@ -63,7 +63,7 @@
       <div class="field">
         <label for="f-url">视频链接</label>
         <textarea id="f-url" rows="2" placeholder="粘贴视频链接，或整段分享文案"></textarea>
-        <div class="hint">发布时间和播放量都会在抓取时自动读取</div>
+        <div id="url-hint" class="hint">发布时间和播放量都会在抓取时自动读取</div>
       </div>
 
       <div class="section">
@@ -84,15 +84,15 @@
         <div class="check-row">
           <label class="check">
             <input id="f-show-digg" type="checkbox" />
-            <span>点赞数</span>
+            <span id="lbl-show1">点赞数</span>
           </label>
           <label class="check">
             <input id="f-show-comment" type="checkbox" />
-            <span>评论数</span>
+            <span id="lbl-show2">评论数</span>
           </label>
           <label class="check">
             <input id="f-show-fans" type="checkbox" />
-            <span>粉丝数</span>
+            <span id="lbl-show3">粉丝数</span>
           </label>
         </div>
         <div class="hint">不勾选的项目不会显示在小窗上（数据仍会抓取）</div>
@@ -112,6 +112,7 @@
           <option value="60">每 60 分钟</option>
         </select>
       </div>
+      <div id="interval-hint" class="hint" style="display: none">他人作品：最低 30 分钟刷新一次</div>
 
       <div class="btn-row">
         <button id="btn-save" class="btn btn-primary">保存并抓取</button>

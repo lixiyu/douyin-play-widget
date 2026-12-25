@@ -7,6 +7,7 @@ const el = {
   settings: $('settings'),
   since: $('since'),
   play: $('play'),
+  playUnit: $('play-unit'),
   delta: $('delta'),
   metrics: $('metrics'),
   cellDigg: $('cell-digg'),
@@ -15,6 +16,14 @@ const el = {
   mDigg: $('m-digg'),
   mComment: $('m-comment'),
   mFans: $('m-fans'),
+  lblSlot1: $('lbl-slot1'),
+  lblSlot2: $('lbl-slot2'),
+  lblSlot3: $('lbl-slot3'),
+  urlHint: $('url-hint'),
+  intervalHint: $('interval-hint'),
+  lblShow1: $('lbl-show1'),
+  lblShow2: $('lbl-show2'),
+  lblShow3: $('lbl-show3'),
   dot: $('status-dot'),
   statusText: $('status-text'),
   btnRefresh: $('btn-refresh'),
@@ -107,34 +116,59 @@ function renderClock() {
   el.since.textContent = `已发布 ${text}`;
 }
 
+function primaryValueOf(h, other) {
+  if (!h) return null;
+  return other ? (h.digg != null ? h.digg : null) : (h.play != null ? h.play : null);
+}
+
 function renderStats() {
   if (!state) return;
+  const other = state.ownerType === 'other';
+  // 大字主指标：自己的作品是播放量；他人作品公开侧没有播放量，改显示点赞数
+  const primary = other ? state.diggCount : state.playCount;
+  el.play.textContent = primary == null ? '—' : fmtCount(primary);
+  el.playUnit.textContent = other ? '次点赞' : '次播放';
 
-  if (state.playCount == null) {
-    el.play.textContent = '—';
-  } else {
-    el.play.textContent = fmtCount(state.playCount);
+  // 三格指标：自己 = 点赞 / 评论 / 粉丝；他人 = 评论 / 收藏 / 分享（点赞已是大字）
+  const slots = other
+    ? [
+        { label: '评论', value: state.commentCount, show: state.showDigg !== false, cell: el.cellDigg, num: el.mDigg, lbl: el.lblSlot1 },
+        { label: '收藏', value: state.collectCount, show: state.showComment !== false, cell: el.cellComment, num: el.mComment, lbl: el.lblSlot2 },
+        { label: '分享', value: state.shareCount, show: state.showFans !== false, cell: el.cellFans, num: el.mFans, lbl: el.lblSlot3 },
+      ]
+    : [
+        { label: '点赞', value: state.diggCount, show: state.showDigg !== false, cell: el.cellDigg, num: el.mDigg, lbl: el.lblSlot1 },
+        { label: '评论', value: state.commentCount, show: state.showComment !== false, cell: el.cellComment, num: el.mComment, lbl: el.lblSlot2 },
+        { label: '粉丝', value: state.followerCount, show: state.showFans !== false, cell: el.cellFans, num: el.mFans, lbl: el.lblSlot3 },
+      ];
+  let anyShown = false;
+  for (const sl of slots) {
+    sl.lbl.textContent = sl.label;
+    sl.num.textContent = sl.value == null ? '—' : fmtCount(sl.value);
+    sl.cell.style.display = sl.show ? '' : 'none';
+    if (sl.show) anyShown = true;
   }
+  el.metrics.style.display = anyShown ? '' : 'none';
 
-  el.mDigg.textContent = state.diggCount == null ? '—' : fmtCount(state.diggCount);
-  el.mComment.textContent = state.commentCount == null ? '—' : fmtCount(state.commentCount);
-  el.mFans.textContent = state.followerCount == null ? '—' : fmtCount(state.followerCount);
+  // 设置里三格开关的文案跟着模式走
+  if (el.lblShow1) {
+    el.lblShow1.textContent = other ? '评论数' : '点赞数';
+    el.lblShow2.textContent = other ? '收藏数' : '评论数';
+    el.lblShow3.textContent = other ? '分享数' : '粉丝数';
+  }
+  if (el.urlHint) {
+    el.urlHint.textContent = other
+      ? '他人作品：显示公开的点赞、评论、收藏、分享，播放量仅作者可见'
+      : '发布时间和播放量都会在抓取时自动读取';
+  }
+  if (el.intervalHint) el.intervalHint.style.display = other ? '' : 'none';
 
-  const showDigg = state.showDigg !== false;
-  const showComment = state.showComment !== false;
-  const showFans = state.showFans !== false;
-  el.cellDigg.style.display = showDigg ? '' : 'none';
-  el.cellComment.style.display = showComment ? '' : 'none';
-  el.cellFans.style.display = showFans ? '' : 'none';
-  el.metrics.style.display = showDigg || showComment || showFans ? '' : 'none';
-
-  // 只比较本次启动后的刷新记录：本次运行里已有两次以上刷新、且播放量确实涨了，才显示「较上次 +N」
+  // 较上次：只比本次启动后的刷新记录，且主指标确实涨了才显示
   const sessionStart = Number(state.sessionStart) || 0;
   const hist = (Array.isArray(state.history) ? state.history : []).filter((h) => h && h.t >= sessionStart);
+  const vals = hist.map((h) => primaryValueOf(h, other)).filter((v) => v != null);
   let diff = 0;
-  if (hist.length >= 2) {
-    diff = hist[hist.length - 1].play - hist[hist.length - 2].play;
-  }
+  if (vals.length >= 2) diff = vals[vals.length - 1] - vals[vals.length - 2];
   if (diff > 0) {
     el.delta.textContent = `较上次 +${fmtCount(diff)}`;
   } else {

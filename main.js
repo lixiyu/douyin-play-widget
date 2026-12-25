@@ -52,6 +52,12 @@ const DEFAULT_CFG = {
   diggCount: null,
   commentCount: null,
   followerCount: null,
+  collectCount: null,
+  shareCount: null,
+  // 作品归属：'' 未判定 / 'self' 自己的作品 / 'other' 他人作品
+  ownerType: '',
+  authorUid: '',
+  playVisible: true,
   showDigg: true,
   showComment: true,
   showFans: true,
@@ -185,6 +191,10 @@ function publicState() {
     diggCount: cfg.diggCount,
     commentCount: cfg.commentCount,
     followerCount: cfg.followerCount,
+    collectCount: cfg.collectCount,
+    shareCount: cfg.shareCount,
+    ownerType: cfg.ownerType || '',
+    playVisible: cfg.playVisible !== false,
     showDigg: cfg.showDigg !== false,
     showComment: cfg.showComment !== false,
     showFans: cfg.showFans !== false,
@@ -239,7 +249,7 @@ function logApp(line) {
   appendCapped(APP_LOG, `${new Date().toISOString()} ${line}`, APP_MAX);
 }
 
-const { extractVideoId, scanForVideo } = require('./lib/scan');
+const { extractVideoId, scanForVideo, scanAwemeDetail } = require('./lib/scan');
 const { appendCapped } = require('./lib/log');
 
 // ---------------------------------------------------------------- video id parsing
@@ -595,7 +605,10 @@ const pageWorkListScript = `async function (videoId) {
         };
         break;
       }
-      if (!j.has_more || !j.max_cursor || String(j.max_cursor) === String(cursor)) break;
+      if (!j.has_more || !j.max_cursor || String(j.max_cursor) === String(cursor)) {
+        out.exhausted = true;
+        break;
+      }
       cursor = j.max_cursor;
     }
   } catch (e) {
@@ -668,7 +681,14 @@ async function fetchCreatorWork(videoId) {
       };
     }
     lastLog.push('== work_list no match: ' + JSON.stringify(out));
-    return { play: null, createTime: null, title: null, source: '', needLogin: !!(out && out.needLogin) };
+    return {
+      play: null,
+      createTime: null,
+      title: null,
+      source: '',
+      needLogin: !!(out && out.needLogin),
+      exhausted: !!(out && out.exhausted),
+    };
   } catch (e) {
     lastLog.push('== work_list error: ' + String((e && e.stack) || e));
     return { play: null, createTime: null, title: null, source: '', needLogin: false };
@@ -677,6 +697,108 @@ async function fetchCreatorWork(videoId) {
       w.destroy();
     } catch {}
   }
+}
+
+// 公开视频详情：打开公开视频页，从 aweme/detail 响应里读作者 uid、发布时间、点赞/评论/收藏/分享
+// 用 CDP 的 Fetch 域在响应阶段直接取 body（Network.getResponseBody 对详情接口会偶发拿不到）
+async function fetchPublicDetail(videoId, waitMs) {
+  const started = Date.now();
+  const w = new BrowserWindow({
+    show: false,
+    width: 1360,
+    height: 900,
+    webPreferences: {
+      partition: PARTITION,
+      backgroundThrottling: false,
+      contextIsolation: true,
+      sandbox: false,
+    },
+  });
+  w.webContents.setAudioMuted(true);
+  w.webContents.setUserAgent(UA);
+  const dbg = w.webContents.debugger;
+  let found = null;
+  let bodies = 0;
+  try {
+    w.loadURL('https://www.douyin.com/video/' + videoId).catch(() => {});
+    await Promise.race([
+      new Promise((resolve) => w.webContents.once('dom-ready', resolve)),
+      sleep(9000),
+    ]);
+    try {
+      dbg.attach('1.3');
+      const release = async (requestId) => {
+        try {
+          await dbg.sendCommand('Fetch.continueResponse', { requestId });
+        } catch {
+          try {
+            await dbg.sendCommand('Fetch.continueRequest', { requestId });
+          } catch {}
+        }
+      };
+      dbg.on('message', async (_e, method, params) => {
+        if (method !== 'Fetch.requestPaused') return;
+        const requestId = params.requestId;
+        const u = (params.request && params.request.url) || '';
+        try {
+          if (!params.responseStatusCode || found || !/aweme\/v1\/web\/aweme\/detail/.test(u)) return;
+          const res = await dbg.sendCommand('Fetch.getResponseBody', { requestId });
+          let body = res.body || '';
+          if (res.base64Encoded) body = Buffer.from(body, 'base64').toString('utf8');
+          const t = body.trim();
+          if (!t.startsWith('{') && !t.startsWith('[')) return;
+          bodies++;
+          let parsed = null;
+          try {
+            parsed = JSON.parse(t);
+          } catch {}
+          const d = parsed ? scanAwemeDetail(parsed, videoId) : null;
+          if (d && (d.createTime != null || d.digg != null || d.collect != null || d.authorUid)) {
+            found = d;
+            lastLog.push(
+              '== public detail ' +
+                u.replace(/\?.*$/, '').replace(/^https?:\/\/[^/]+/, '') +
+                ' author=' + (d.authorUid || '?') + ' digg=' + d.digg + ' comment=' + d.comment + ' collect=' + d.collect
+            );
+          }
+        } catch (e) {
+          lastLog.push('public detail body failed: ' + String((e && e.message) || e));
+        } finally {
+          await release(requestId);
+        }
+      });
+      const ok = await Promise.race([
+        dbg
+          .sendCommand('Fetch.enable', {
+            patterns: [{ urlPattern: '*aweme/v1/web/aweme/detail*', requestStage: 'Response' }],
+          })
+          .then(() => true),
+        sleep(3000).then(() => false),
+      ]);
+      if (ok) {
+        // 挂上监听后刷新一次，确保详情接口响应被完整抓到
+        const reloaded = new Promise((resolve) => w.webContents.once('did-finish-load', resolve));
+        w.webContents.reload();
+        await Promise.race([reloaded, sleep(8000)]);
+      }
+    } catch (e) {
+      lastLog.push('public detail debugger failed: ' + String((e && e.message) || e));
+    }
+    const t0 = Date.now();
+    while (Date.now() - t0 < waitMs && !found) await sleep(250);
+  } catch (e) {
+    lastLog.push('public detail error: ' + String((e && e.message) || e));
+  }
+  try {
+    dbg.detach();
+  } catch {}
+  try {
+    w.destroy();
+  } catch {}
+  if (!found) {
+    lastLog.push('== public detail not found (' + (Date.now() - started) + 'ms, bodies=' + bodies + ')');
+  }
+  return found;
 }
 
 // open url in a hidden window, capture json responses, look for our video's stats
@@ -1177,17 +1299,31 @@ function activeSource() {
 }
 
 function applyPlayResult(play, createTime, title, sourceLabel, extra) {
+  const ex = extra || {};
+  if (ex.ownerType) cfg.ownerType = ex.ownerType;
+  if (ex.authorUid != null) cfg.authorUid = String(ex.authorUid);
+  if (ex.digg != null) cfg.diggCount = ex.digg;
+  if (ex.comment != null) cfg.commentCount = ex.comment;
+  if (ex.collect != null) cfg.collectCount = ex.collect;
+  if (ex.share != null) cfg.shareCount = ex.share;
+  if (ex.follower != null) cfg.followerCount = ex.follower;
+  const isOther = cfg.ownerType === 'other';
   if (play != null) {
     cfg.playCount = play;
     cfg.playUpdatedAt = Date.now();
     cfg.playSource = sourceLabel;
-    cfg.history.push({ t: Date.now(), play });
-    if (cfg.history.length > 80) cfg.history = cfg.history.slice(-80);
+    cfg.playVisible = true;
+  } else if (isOther) {
+    // 他人的作品公开侧不提供播放量：不当成 0，只标记本次更新时间
+    cfg.playCount = null;
+    cfg.playVisible = false;
+    cfg.playUpdatedAt = Date.now();
+    cfg.playSource = sourceLabel;
   }
-  if (extra) {
-    if (extra.digg != null) cfg.diggCount = extra.digg;
-    if (extra.comment != null) cfg.commentCount = extra.comment;
-    if (extra.follower != null) cfg.followerCount = extra.follower;
+  const hasData = play != null || (isOther && (cfg.diggCount != null || cfg.collectCount != null));
+  if (hasData) {
+    cfg.history.push({ t: Date.now(), play: play != null ? play : null, digg: cfg.diggCount });
+    if (cfg.history.length > 80) cfg.history = cfg.history.slice(-80);
   }
   if (createTime != null && !cfg.publishedAt) {
     cfg.publishedAt = new Date(createTime * 1000).toISOString();
@@ -1226,7 +1362,7 @@ async function refreshOfficial() {
   fetching = false;
 
   if (res && res.ok) {
-    applyPlayResult(res.play, res.createTime, res.title, '官方接口');
+    applyPlayResult(res.play, res.createTime, res.title, '官方接口', { ownerType: 'self' });
     try {
       lastLog.push('official play=' + res.play + ' createTime=' + res.createTime);
       writeLog(lastLog);
@@ -1261,54 +1397,152 @@ async function refreshScrape() {
   lastLog = [];
   const t0 = Date.now();
   let errMsg = '';
-  refreshWebAccount();
-  setStatus('fetching', '正在抓取播放量…');
+  setStatus('fetching', '正在抓取…');
+  await refreshWebAccount();
 
   let play = null;
   let createTime = null;
   let title = null;
   let source = '';
   let extra = null;
+  let ownerType = '';
   let needLoginHits = 0;
+  let externalDetailFailed = false;
   try {
-    // 主路径：创作者中心「作品管理」列表接口（快，通常 3 秒内出结果）
-    const r0 = await fetchCreatorWork(cfg.videoId);
-    if (r0) {
-      play = r0.play;
-      createTime = r0.createTime;
-      title = r0.title;
-      source = r0.source;
-      extra = { digg: r0.digg, comment: r0.comment, follower: r0.follower };
-      if (r0.needLogin) needLoginHits++;
+    // 先确认登录账号 uid，用来判断作品归属
+    if (!webAcct.loggedIn || !webAcct.uid) {
+      await refreshWebAccount({ force: true });
     }
-    // 兜底：旧路径（数据中心页面 / 公开视频页），主路径没拿全时再跑
-    if (play == null || createTime == null || !title) {
-      const r1 = await attemptFetch(
-        'https://creator.douyin.com/creator-micro/data-center/content',
-        cfg.videoId,
-        22000,
-        { scroll: true }
-      );
-      if (r1) {
-        if (play == null && r1.play != null) {
-          play = r1.play;
-          source = r1.source;
-        }
-        if (createTime == null) createTime = r1.createTime;
-        if (!title) title = r1.title;
-        if (r1.needLogin) needLoginHits++;
+    const myUid = sanitizeUid(webAcct.uid);
+
+    // 1) 公开视频详情：所有视频都能读到作者 uid、发布时间、公开互动数据
+    const detail = await fetchPublicDetail(cfg.videoId, 12000);
+    if (detail) {
+      createTime = detail.createTime;
+      title = detail.title;
+    }
+    const authorUid = detail && detail.authorUid ? sanitizeUid(detail.authorUid) : '';
+    if (authorUid && myUid) ownerType = authorUid === myUid ? 'self' : 'other';
+
+    if (ownerType === 'other') {
+      // 他人作品：只用公开数据，不调创作者中心
+      lastLog.push('== owner=other author=' + authorUid + ' (myUid=' + myUid + ')');
+      extra = {
+        ownerType: 'other',
+        authorUid,
+        digg: detail.digg,
+        comment: detail.comment,
+        collect: detail.collect,
+        share: detail.share,
+      };
+      source = 'https://www.douyin.com/video/' + cfg.videoId;
+    } else {
+      // 自己的作品（或归属未知先按自己试）：创作者中心作品列表拿播放量等
+      if (ownerType !== 'self') {
+        lastLog.push('== owner unknown (myUid=' + (myUid || '?') + ' author=' + (authorUid || '?') + ') → try creator');
       }
-    }
-    if (play == null || createTime == null || !title) {
-      const r2 = await attemptFetch('https://www.douyin.com/video/' + cfg.videoId, cfg.videoId, 14000);
-      if (r2) {
-        if (r2.needLogin) needLoginHits++;
-        if (play == null && r2.play != null) {
-          play = r2.play;
-          source = r2.source;
+      const r0 = await fetchCreatorWork(cfg.videoId);
+      let otherCandidate = false;
+      if (r0) {
+        if (r0.play != null || r0.createTime != null) {
+          ownerType = 'self';
+          play = r0.play;
+          source = r0.source;
+          if (createTime == null) createTime = r0.createTime;
+          if (!title) title = r0.title;
+          extra = {
+            ownerType: 'self',
+            authorUid: myUid || authorUid || '',
+            digg: r0.digg != null ? r0.digg : detail ? detail.digg : null,
+            comment: r0.comment != null ? r0.comment : detail ? detail.comment : null,
+            follower: r0.follower,
+            collect: detail ? detail.collect : null,
+            share: detail ? detail.share : null,
+          };
         }
-        if (createTime == null) createTime = r2.createTime;
-        if (!title) title = r2.title;
+        if (r0.needLogin) needLoginHits++;
+        // 作品列表完整翻完仍没找到目标视频 → 不是当前登录账号的作品（他人作品）
+        if (ownerType !== 'self' && r0.exhausted) otherCandidate = true;
+      }
+      if (otherCandidate) {
+        // 他人作品：公开详情第一次没抓到，短等待再试一次
+        lastLog.push('== not in creator work_list → treat as other, retry public detail');
+        const d2 = await fetchPublicDetail(cfg.videoId, 8000);
+        if (d2) {
+          if (createTime == null) createTime = d2.createTime;
+          if (!title) title = d2.title;
+          ownerType = 'other';
+          extra = {
+            ownerType: 'other',
+            authorUid: d2.authorUid || '',
+            digg: d2.digg,
+            comment: d2.comment,
+            collect: d2.collect,
+            share: d2.share,
+          };
+          source = 'https://www.douyin.com/video/' + cfg.videoId;
+        } else {
+          externalDetailFailed = true;
+        }
+      }
+      // 兜底：旧路径（数据中心页面 / 公开视频页）——只在确认不了归属时用
+      if (!otherCandidate && (play == null || createTime == null || !title)) {
+        const r1 = await attemptFetch(
+          'https://creator.douyin.com/creator-micro/data-center/content',
+          cfg.videoId,
+          22000,
+          { scroll: true }
+        );
+        if (r1) {
+          if (play == null && r1.play != null) {
+            play = r1.play;
+            ownerType = 'self';
+            source = r1.source;
+          }
+          if (createTime == null) createTime = r1.createTime;
+          if (!title) title = r1.title;
+          if (r1.needLogin) needLoginHits++;
+        }
+      }
+      if (!otherCandidate && (play == null || createTime == null || !title)) {
+        const r2 = await attemptFetch('https://www.douyin.com/video/' + cfg.videoId, cfg.videoId, 14000);
+        if (r2) {
+          if (r2.needLogin) needLoginHits++;
+          if (play == null && r2.play != null) {
+            play = r2.play;
+            ownerType = 'self';
+            source = r2.source;
+          }
+          if (createTime == null) createTime = r2.createTime;
+          if (!title) title = r2.title;
+        }
+      }
+      if (ownerType === 'self' || play != null) {
+        extra = Object.assign(
+          {
+            ownerType: 'self',
+            authorUid: myUid || authorUid || '',
+            digg: detail ? detail.digg : null,
+            comment: detail ? detail.comment : null,
+            collect: detail ? detail.collect : null,
+            share: detail ? detail.share : null,
+          },
+          extra || {}
+        );
+        extra.ownerType = 'self';
+      } else if (detail) {
+        // 两个来源都拿不到播放量，但公开详情有数据：按他人作品展示公开指标
+        ownerType = 'other';
+        extra = {
+          ownerType: 'other',
+          authorUid,
+          digg: detail.digg,
+          comment: detail.comment,
+          collect: detail.collect,
+          share: detail.share,
+        };
+        source = 'https://www.douyin.com/video/' + cfg.videoId;
+        lastLog.push('== creator gave no play count → fallback to public data as other');
       }
     }
   } catch (e) {
@@ -1318,38 +1552,51 @@ async function refreshScrape() {
 
   fetching = false;
 
-  if (play != null) {
-    needLoginHits = 0;
-    applyPlayResult(play, createTime, title, /creator\.douyin/.test(source) ? '创作者中心' : '抖音网页', extra);
+  const ok = ownerType === 'other' ? !!(extra && (extra.digg != null || extra.collect != null)) : play != null;
+  if (ownerType) {
+    applyPlayResult(
+      ownerType === 'other' ? null : play,
+      createTime,
+      title,
+      ownerType === 'other' ? '公开页面' : /creator\.douyin/.test(source) ? '创作者中心' : '抖音网页',
+      extra
+    );
   } else {
     saveCfg();
   }
 
   try {
     lastLog.push(
-      'play=' + play + ' createTime=' + createTime + ' digg=' + cfg.diggCount + ' comment=' + cfg.commentCount + ' follower=' + cfg.followerCount + ' title=' + title
+      'play=' + (ownerType === 'other' ? '仅作者可见' : play) + ' createTime=' + createTime +
+        ' owner=' + (ownerType || '?') + ' digg=' + cfg.diggCount + ' comment=' + cfg.commentCount +
+        ' follower=' + cfg.followerCount + ' collect=' + cfg.collectCount + ' share=' + cfg.shareCount +
+        ' title=' + title
     );
     writeLog(lastLog);
   } catch {}
 
   const cost = Date.now() - t0;
-  if (play != null) {
-    logHistory(
-      `scrape ok ${cost}ms play=${play} digg=${cfg.diggCount} comment=${cfg.commentCount} follower=${cfg.followerCount} src=${/creator\.douyin/.test(source) ? 'creator' : 'web'}`
-    );
+  if (ok) {
+    if (ownerType === 'other') {
+      logHistory(`scrape ok ${cost}ms mode=other digg=${cfg.diggCount} comment=${cfg.commentCount} collect=${cfg.collectCount} share=${cfg.shareCount}`);
+    } else {
+      logHistory(`scrape ok ${cost}ms mode=self play=${play} digg=${cfg.diggCount} comment=${cfg.commentCount} follower=${cfg.followerCount} src=${/creator\.douyin/.test(source) ? 'creator' : 'web'}`);
+    }
   } else {
-    logHistory(`scrape fail ${cost}ms needLogin=${needLoginHits >= 1}${errMsg ? ' error=' + errMsg.slice(0, 160) : ''}`);
+    logHistory(`scrape fail ${cost}ms owner=${ownerType || '?'} needLogin=${needLoginHits >= 1}${errMsg ? ' error=' + errMsg.slice(0, 160) : ''}`);
   }
 
-  if (play != null) {
+  if (ok) {
     setStatus('ok', '');
   } else if (needLoginHits >= 1) {
     setStatus('need_login', '登录已过期，点设置重新扫码登录');
+  } else if (externalDetailFailed) {
+    setStatus('error', '没抓到该视频的公开数据，稍后重试');
   } else {
-    setStatus('error', '没抓到播放量（登录可能已过期，或页面改版）');
+    setStatus('error', '没抓到数据（视频可能已删除或仅自己可见）');
   }
   scheduleRefresh();
-  return { ok: play != null };
+  return { ok };
 }
 
 async function refreshNow() {
@@ -1367,7 +1614,9 @@ function scheduleRefresh() {
     clearInterval(refreshTimer);
     refreshTimer = null;
   }
-  const ms = Math.max(1, Number(cfg.refreshMinutes) || 10) * 60000;
+  let ms = Math.max(1, Number(cfg.refreshMinutes) || 10) * 60000;
+  // 他人的作品：公开数据刷新慢一点，至少 30 分钟一次，降低请求频率
+  if (cfg.ownerType === 'other') ms = Math.max(ms, 30 * 60000);
   if (cfg.auto && cfg.videoId) {
     nextRefreshAt = Date.now() + ms;
     refreshTimer = setInterval(() => {
@@ -1457,6 +1706,11 @@ ipcMain.handle('save-video', async (_e, payload) => {
       cfg.playSource = '';
       cfg.diggCount = null;
       cfg.commentCount = null;
+      cfg.collectCount = null;
+      cfg.shareCount = null;
+      cfg.ownerType = '';
+      cfg.authorUid = '';
+      cfg.playVisible = true;
       cfg.history = [];
     } else if (id) {
       cfg.videoId = id;
@@ -1644,6 +1898,10 @@ app.whenReady().then(async () => {
         diggCount: 3421,
         commentCount: 286,
         followerCount: 12890,
+        collectCount: 512,
+        shareCount: 88,
+        ownerType: 'self',
+        playVisible: true,
         showDigg: true,
         showComment: true,
         showFans: true,
