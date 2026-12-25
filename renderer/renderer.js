@@ -253,17 +253,18 @@ let knownAccounts = [];
 
 function relistAccounts() {
   if (!el.acctList) return;
-  el.acctList.hidden = !acctListOpen;
+  const hasSaved = knownAccounts.some((a) => !a.guest);
+  el.acctList.hidden = !acctListOpen || !hasSaved;
   if (!acctListOpen) return;
   el.acctList.innerHTML = '';
   el.acctList.classList.toggle('busy', acctBusy);
+  if (!hasSaved) return;
 
   const cur = knownAccounts.find((a) => a.active);
   const loggedIn = !!cur && !cur.guest;
-  const hasSaved = knownAccounts.some((a) => !a.guest);
 
-  // 列表头：退出当前账号（只清这个账号的 cookie 并把它从列表移除）
-  if (hasSaved) {
+  // 列表头：退出当前账号（只清这个账号的登录信息并把它从列表移除）
+  {
     const head = document.createElement('div');
     head.className = 'acct-head';
     const title = document.createElement('span');
@@ -273,9 +274,9 @@ function relistAccounts() {
     out.type = 'button';
     out.className = 'acct-logout';
     out.textContent = '退出';
-  out.title = loggedIn
-    ? `退出当前账号${cur.nickname ? '：' + cur.nickname : ''}（清除这个账号的登录信息）`
-    : '当前没有登录的账号';
+    out.title = loggedIn
+      ? `退出当前账号${cur.nickname ? '：' + cur.nickname : ''}（清除这个账号的登录信息）`
+      : '当前没有登录的账号';
     out.disabled = acctBusy || !loggedIn;
     out.addEventListener('click', () => logoutCurrent(cur));
     head.append(title, out);
@@ -283,6 +284,7 @@ function relistAccounts() {
   }
 
   for (const a of knownAccounts) {
+    if (a.guest) continue;
     const b = document.createElement('button');
     b.type = 'button';
     b.className = 'acct-item' + (a.active ? ' active' : '');
@@ -292,18 +294,11 @@ function relistAccounts() {
     name.textContent = a.nickname || `账号 ${String(a.uid).slice(-4)}`;
     const tag = document.createElement('span');
     tag.className = 'acct-tag' + (a.active ? ' current' : '');
-    tag.textContent = a.active ? '当前' : a.guest ? '公开数据' : '点按切换';
+    tag.textContent = a.active ? '当前' : '点按切换';
     b.append(name, tag);
     b.addEventListener('click', () => pickAccount(a));
     el.acctList.appendChild(b);
   }
-  const add = document.createElement('button');
-  add.type = 'button';
-  add.className = 'acct-item acct-item-add';
-  add.disabled = acctBusy;
-  add.textContent = '＋ 扫码登录其他账号';
-  add.addEventListener('click', () => window.widget.login());
-  el.acctList.appendChild(add);
 }
 
 async function logoutCurrent(cur) {
@@ -343,6 +338,8 @@ async function toggleAccountList() {
     } catch {
       knownAccounts = [];
     }
+    // 一个已保存的账号都没有：列表没东西可显示，就不展开了（登录用上面的「扫码登录」）
+    if (!knownAccounts.some((a) => !a.guest)) acctListOpen = false;
   }
   relistAccounts();
   renderWebAcct();

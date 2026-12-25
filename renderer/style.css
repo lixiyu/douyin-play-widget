@@ -656,12 +656,6 @@ body {
   color: var(--warn);
 }
 
-.acct-item-add {
-  justify-content: center;
-  color: var(--accent);
-  background: rgba(125, 211, 252, 0.08);
-}
-
 .acct-list.busy .acct-item,
 .acct-list.busy .acct-logout {
   pointer-events: none;
