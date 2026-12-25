@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2d3e"/><stop offset="0.55" stop-color="#171923"/><stop offset="1" stop-color="#0c0d13"/></linearGradient>
+    <linearGradient id="cyan" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6ff5ef"/><stop offset="1" stop-color="#22b8d6"/></linearGradient>
+    <linearGradient id="pink" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff6a86"/><stop offset="1" stop-color="#fe2c55"/></linearGradient>
+    <linearGradient id="white2" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#dfe5fb"/></linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity="0.14"/><stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="16" stdDeviation="20" flood-color="#000000" flood-opacity="0.45"/></filter>
+    <clipPath id="clipBody"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#bg)" filter="url(#shadow)"/>
+  <g clip-path="url(#clipBody)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#sheen)"/>
+
+    <circle cx="512" cy="512" r="272" fill="none" stroke="url(#cyan)" stroke-width="34" stroke-linecap="round" stroke-dasharray="1340 370" transform="rotate(-90 512 512)"/>
+    <circle cx="512" cy="512" r="272" fill="none" stroke="url(#pink)" stroke-width="34" stroke-linecap="round" stroke-dasharray="200 1510" transform="rotate(-90 512 512)"/>
+    <path d="M512.0 316.0 L512.0 288.0" stroke="#ffffff" stroke-opacity="0.55" stroke-width="26" stroke-linecap="round"/>
+    <path d="M708.0 512.0 L736.0 512.0" stroke="#ffffff" stroke-opacity="0.55" stroke-width="26" stroke-linecap="round"/>
+    <path d="M512.0 708.0 L512.0 736.0" stroke="#ffffff" stroke-opacity="0.55" stroke-width="26" stroke-linecap="round"/>
+    <path d="M316.0 512.0 L288.0 512.0" stroke="#ffffff" stroke-opacity="0.55" stroke-width="26" stroke-linecap="round"/>
+    <!-- minute hand up -->
+    <path d="M512 512 L512 306" stroke="url(#white2)" stroke-width="42" stroke-linecap="round"/>
+    <!-- play as hand pointing right -->
+    <circle cx="512" cy="512" r="120" fill="#13151f" stroke="#ffffff" stroke-opacity="0.10" stroke-width="6"/>
+    <path d="M482 426 L632 512 L482 598 Z" fill="url(#pink)" stroke="url(#pink)" stroke-width="44" stroke-linejoin="round"/>
+  </g>
+  <rect x="103" y="103" width="818" height="818" rx="183" fill="none" stroke="#ffffff" stroke-opacity="0.10" stroke-width="6"/>
+</svg>

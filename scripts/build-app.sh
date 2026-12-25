@@ -14,6 +14,7 @@ rm -f Resources/default_app.asar
 mkdir -p Resources/app
 cp "$ROOT/package.json" "$ROOT/main.js" "$ROOT/preload.js" Resources/app/
 cp -R "$ROOT/lib" "$ROOT/renderer" Resources/app/
+cp "$ROOT/assets/icon.icns" Resources/icon.icns
 
 node -e '
 const fs=require("fs");const p="Resources/app/package.json";
@@ -23,6 +24,7 @@ fs.writeFileSync(p,JSON.stringify({name:j.name,productName:j.productName,version
 
 plutil -replace CFBundleExecutable -string DouyinWidget Info.plist
 plutil -replace CFBundleIdentifier -string local.douyin.widget Info.plist
+plutil -replace CFBundleIconFile -string icon Info.plist
 plutil -replace CFBundleName -string "抖音计时小窗" Info.plist
 plutil -replace CFBundleDisplayName -string "抖音计时小窗" Info.plist
 
