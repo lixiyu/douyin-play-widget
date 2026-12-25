@@ -513,7 +513,7 @@ function sessionLooksValid(uid) {
   return true;
 }
 
-// 设置面板「切换账号」列表：只显示登录 cookie 有效的账号 + 未登录模式（guest）
+// 设置面板「切换账号」列表：只显示登录 cookie 有效的账号（未登录模式不进列表）
 function listKnownAccounts() {
   const out = [];
   let names = [];
@@ -542,16 +542,6 @@ function listKnownAccounts() {
       active: uid === activeUid,
     });
   }
-  out.sort((a, b) => Number(b.active) - Number(a.active));
-  // 未登录模式始终在列表里；没在用时排在最后
-  out.push({
-    uid: GUEST_UID,
-    nickname: '未登录（公开数据）',
-    guest: true,
-    hasSession: false,
-    savedAt: '',
-    active: activeUid === GUEST_UID,
-  });
   out.sort((a, b) => Number(b.active) - Number(a.active));
   return out;
 }
