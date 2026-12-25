@@ -39,6 +39,7 @@ const el = {
   btnSave: $('btn-save'),
   btnLogin: $('btn-login'),
   btnScan: $('btn-scan'),
+  btnLogout: $('btn-logout'),
   acctList: $('acct-list'),
   webAcctRow: $('web-acct-row'),
   webAcctDot: $('web-acct-dot'),
@@ -243,6 +244,7 @@ function renderWebAcct() {
     el.webAcctDot.className = 'dot need_login';
   }
   if (el.acctList) el.acctList.hidden = !acctListOpen;
+  if (el.btnLogout) el.btnLogout.disabled = !state.webLoggedIn;
 }
 
 // ------------------------------------------------------------ 切换账号列表
@@ -259,29 +261,6 @@ function relistAccounts() {
   el.acctList.innerHTML = '';
   el.acctList.classList.toggle('busy', acctBusy);
   if (!hasSaved) return;
-
-  const cur = knownAccounts.find((a) => a.active);
-  const loggedIn = !!cur && !cur.guest;
-
-  // 列表头：退出当前账号（只清这个账号的登录信息并把它从列表移除）
-  {
-    const head = document.createElement('div');
-    head.className = 'acct-head';
-    const title = document.createElement('span');
-    title.className = 'acct-head-title';
-    title.textContent = '已保存的账号';
-    const out = document.createElement('button');
-    out.type = 'button';
-    out.className = 'acct-logout';
-    out.textContent = '退出';
-    out.title = loggedIn
-      ? `退出当前账号${cur.nickname ? '：' + cur.nickname : ''}（清除这个账号的登录信息）`
-      : '当前没有登录的账号';
-    out.disabled = acctBusy || !loggedIn;
-    out.addEventListener('click', () => logoutCurrent(cur));
-    head.append(title, out);
-    el.acctList.appendChild(head);
-  }
 
   for (const a of knownAccounts) {
     if (a.guest) continue;
@@ -301,9 +280,9 @@ function relistAccounts() {
   }
 }
 
-async function logoutCurrent(cur) {
-  if (acctBusy || !cur || cur.guest) return;
-  const name = cur.nickname || `账号 ${String(cur.uid).slice(-4)}`;
+async function logoutCurrent() {
+  if (acctBusy || !state || !state.webLoggedIn) return;
+  const name = state.webNickname || '当前账号';
   if (
     !window.confirm(
       `退出账号「${name}」？\n会清掉这个账号的登录信息，并把它从列表里移除；\n下次再用它需要重新扫码。\n其他账号不受影响。`
@@ -323,6 +302,7 @@ async function logoutCurrent(cur) {
     } catch {
       knownAccounts = [];
     }
+    if (!knownAccounts.some((a) => !a.guest)) acctListOpen = false;
   } finally {
     acctBusy = false;
     relistAccounts();
@@ -501,6 +481,10 @@ el.btnLogin.addEventListener('click', () => {
 
 el.btnScan.addEventListener('click', () => {
   window.widget.login();
+});
+
+el.btnLogout.addEventListener('click', () => {
+  logoutCurrent();
 });
 
 el.btnQuit.addEventListener('click', () => {
