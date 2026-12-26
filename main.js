@@ -1,11 +1,14 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, session, screen, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, session, screen, shell, Notification, safeStorage } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const os = require('node:os');
 const http = require('node:http');
 const crypto = require('node:crypto');
+const { HISTORY_LIMIT, normalizeHistory, buildPoint, appendPoint, seriesForMetric, METRIC_KEYS } = require('./lib/trend');
+const { crossedMilestones, markCrossed } = require('./lib/milestone');
+const { createSessionStore, atomicWriteFile } = require('./lib/secure-store');
 
 const DATA_DIR = path.join(os.homedir(), '.douyin-widget');
 const LEGACY_CONFIG_PATH = path.join(DATA_DIR, 'config.json');
@@ -72,6 +75,13 @@ const DEFAULT_CFG = {
   auto: true,
   refreshMinutes: 10,
   history: [],
+  // 专注模式：隐藏数字；汇报方式 every100（每增 100 次）/ hourly（每小时）
+  focusMode: false,
+  focusReport: 'every100',
+  // 当前作品已提醒过的播放里程碑：{ "1000": { at, play } }
+  milestonesHit: {},
+  // 专注模式汇报基线（按作品隔离）
+  focusState: { vid: '', basePlay: null, lastReportPlay: null, lastReportAt: 0 },
   bounds: null,
   openAtLogin: false,
   // 只走网页抓取；不保存任何开放平台密钥/令牌
@@ -92,6 +102,10 @@ const LEGACY_SECRET_KEYS = [
   'authAt',
 ];
 
+function emptyFocusState(videoId) {
+  return { vid: String(videoId || ''), basePlay: null, lastReportPlay: null, lastReportAt: 0 };
+}
+
 function loadCfgFrom(p) {
   try {
     const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -99,16 +113,37 @@ function loadCfgFrom(p) {
     for (const k of LEGACY_SECRET_KEYS) delete merged[k];
     // 官方接口入口已从界面隐藏：旧配置里的 auto/official 也一律按网页抓取运行
     merged.sourceMode = 'scrape';
+    // 历史统一成带视频 ID 的结构（旧记录都是当前视频的）
+    merged.history = normalizeHistory(raw.history, merged.videoId);
+    merged.milestonesHit =
+      raw.milestonesHit && typeof raw.milestonesHit === 'object' && !Array.isArray(raw.milestonesHit)
+        ? { ...raw.milestonesHit }
+        : {};
+    merged.focusMode = !!raw.focusMode;
+    merged.focusReport = raw.focusReport === 'hourly' ? 'hourly' : 'every100';
+    const fsRaw = raw.focusState && typeof raw.focusState === 'object' ? raw.focusState : null;
+    const vid = String(merged.videoId || '');
+    if (fsRaw && String(fsRaw.vid || '') === vid) {
+      const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+      merged.focusState = {
+        vid,
+        basePlay: num(fsRaw.basePlay),
+        lastReportPlay: num(fsRaw.lastReportPlay),
+        lastReportAt: Number.isFinite(Number(fsRaw.lastReportAt)) ? Number(fsRaw.lastReportAt) : 0,
+      };
+    } else {
+      merged.focusState = emptyFocusState(vid);
+    }
     return merged;
   } catch {
-    return { ...DEFAULT_CFG };
+    return { ...DEFAULT_CFG, history: [], milestonesHit: {}, focusState: emptyFocusState('') };
   }
 }
 
 function saveCfg() {
   try {
     fs.mkdirSync(acctDir, { recursive: true });
-    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    atomicWriteFile(cfgPath, JSON.stringify(cfg, null, 2));
   } catch (e) {
     console.error('saveCfg failed', e);
   }
@@ -183,6 +218,12 @@ let lastLog = [];
 // 网页抓取的登录账号（用于设置面板显示“已登录：昵称”）
 let webAcct = { loggedIn: false, nickname: '', uid: '' };
 let webAcctReady = false;
+// 数据写回保护：换账号/换视频/新一轮刷新都会让旧请求的上下文失效，旧响应直接丢弃
+let stateEpoch = 0;
+let lastNotice = null;
+let focusTimer = null;
+let securityNotices = new Map(); // uid -> { reason, at } 登录凭据解密失败等（原文件已保留）
+let encryptionWarned = false;
 
 // ---------------------------------------------------------------- helpers
 
@@ -215,8 +256,15 @@ function publicState() {
     auto: cfg.auto,
     refreshMinutes: cfg.refreshMinutes,
     history: cfg.history.slice(-12),
+    historyCount: cfg.history.length,
     sessionStart: SESSION_START,
     openAtLogin: !!cfg.openAtLogin,
+    // 身份与安全提示（渲染端用来隔离趋势数据、显示凭据问题）
+    accountUid: activeUid,
+    focusMode: !!cfg.focusMode,
+    focusReport: cfg.focusReport === 'hourly' ? 'hourly' : 'every100',
+    encryptionAvailable: sessionStoreReady(),
+    securityWarning: currentSecurityWarning(),
     status,
     nextRefreshAt,
     fetching,
@@ -390,6 +438,8 @@ async function switchAccount(uid) {
   activeUid = id;
   acctDir = targetDir;
   cfgPath = path.join(acctDir, 'config.json');
+  // 账号切换后，之前发出但还没回来的抓取请求一律作废
+  stateEpoch++;
   if (isGuestUid(id)) {
     try {
       await session.fromPartition(PARTITION).clearStorageData({
@@ -411,7 +461,7 @@ async function switchAccount(uid) {
   // 从「未登录模式」登录账号：新账号还没设视频的话，把未登录时看的视频带过去
   if (prevWasGuest && prevCfg.videoId && !cfg.videoId) {
     for (const k of VIDEO_CARRY_KEYS) cfg[k] = prevCfg[k];
-    cfg.history = Array.isArray(prevCfg.history) ? prevCfg.history.slice(-80) : [];
+    cfg.history = Array.isArray(prevCfg.history) ? prevCfg.history.slice() : [];
   }
   cfg.bounds = keep.bounds;
   cfg.openAtLogin = keep.openAtLogin;
@@ -424,11 +474,72 @@ async function switchAccount(uid) {
 }
 
 // ---------------------------------------------------------------- 记住每个账号的登录态
-// 登录 cookie 存在 accounts/<uid>/session.json（权限 600，仅当前系统用户可读），切换账号免扫码
-const SESSION_FILE = 'session.json';
+// 登录凭据用 Electron safeStorage 加密另存为 accounts/<uid>/session.enc（权限 600）；
+// 旧的明文 session.json 会原子迁移并删除旧明文。加密不可用时不写明文；解密失败时原文件保留不动。
+let sessionStore = null;
 
-function sessionPath(uid) {
-  return path.join(ACCOUNTS_DIR, sanitizeUid(uid), SESSION_FILE);
+function safeStorageAdapter() {
+  // 仅用于离线排查/测试模拟系统加密不可用
+  if (process.env.DOUYIN_WIDGET_DISABLE_SAFE_STORAGE === '1') return null;
+  return safeStorage;
+}
+
+function getSessionStore() {
+  if (!sessionStore) {
+    sessionStore = createSessionStore({
+      safeStorage: safeStorageAdapter(),
+      log: (m) => logApp(m),
+      nowIso: () => new Date().toISOString(),
+    });
+  }
+  return sessionStore;
+}
+
+function sessionStoreReady() {
+  return getSessionStore().encryptionAvailable();
+}
+
+function accountDirOf(uid) {
+  return path.join(ACCOUNTS_DIR, sanitizeUid(uid));
+}
+
+function accountLabel(uid) {
+  try {
+    const c = loadCfgFrom(path.join(ACCOUNTS_DIR, sanitizeUid(uid), 'config.json'));
+    if (c.nickname) return `「${c.nickname}」`;
+  } catch {}
+  return `（${String(uid).slice(-4)}）`;
+}
+
+function currentSecurityWarning() {
+  const parts = [];
+  if (!sessionStoreReady()) {
+    parts.push('系统加密当前不可用：登录信息不会保存到本机，本次登录只在本次运行有效');
+  }
+  const bad = [...securityNotices.keys()].filter((uid) => !isGuestUid(uid));
+  if (bad.length) {
+    const names = bad.slice(0, 2).map((uid) => accountLabel(uid));
+    parts.push(
+      `账号${names.join('、')}${bad.length > 2 ? `等 ${bad.length} 个` : ''}的登录信息无法读取，原文件已原样保留；请重新扫码登录`
+    );
+  }
+  return parts.join('；');
+}
+
+function recordSessionIssue(uid, reason) {
+  const id = sanitizeUid(uid);
+  if (!id || isGuestUid(id)) return;
+  const prev = securityNotices.get(id);
+  if (prev && prev.reason === reason) return;
+  securityNotices.set(id, { reason, at: Date.now() });
+  logApp(`session unreadable uid=${id} reason=${reason} → original file kept`);
+  pushState();
+  emitNotice({
+    kind: 'security',
+    title: '登录信息无法读取',
+    body: `账号${accountLabel(id)}的登录信息无法读取，原文件已保留，请重新扫码登录`,
+    alwaysWindow: true,
+  });
 }
 
 function isDouyinCookie(c) {
@@ -463,7 +574,7 @@ async function applyCookies(ses, cookies) {
   return n;
 }
 
-// 把某个会话里的抖音 cookie 存到对应账号目录；没有核心登录 cookie 就不写
+// 把某个会话里的抖音 cookie 加密存到对应账号目录；没有核心登录 cookie 就不写
 async function saveSession(uid, ses) {
   const id = sanitizeUid(uid);
   if (!id || isGuestUid(id)) return false;
@@ -475,45 +586,128 @@ async function saveSession(uid, ses) {
     }
     const dir = path.join(ACCOUNTS_DIR, id);
     fs.mkdirSync(dir, { recursive: true });
-    const p = path.join(dir, SESSION_FILE);
-    fs.writeFileSync(p, JSON.stringify({ uid: id, savedAt: new Date().toISOString(), cookies }, null, 2), {
-      mode: 0o600,
-    });
-    try {
-      fs.chmodSync(p, 0o600);
-    } catch {}
+    const r = getSessionStore().save(dir, { uid: id, savedAt: new Date().toISOString(), cookies });
+    if (!r.ok) {
+      logApp(`session save failed uid=${id} reason=${r.reason} (no plaintext fallback)`);
+      if (r.reason === 'encryption_unavailable' && !encryptionWarned) {
+        encryptionWarned = true;
+        pushState();
+      }
+      return false;
+    }
+    securityNotices.delete(id);
+    if (r.backedUp) logApp(`session saved uid=${id} (unreadable old file backed up)`);
     return true;
-  } catch {
+  } catch (e) {
+    logApp(`session save error uid=${id} ${String((e && e.message) || e)}`);
     return false;
   }
 }
 
-function loadSession(uid) {
-  try {
-    const raw = JSON.parse(fs.readFileSync(sessionPath(uid), 'utf8'));
-    const cookies = Array.isArray(raw.cookies) ? raw.cookies : [];
-    if (!cookies.length) return null;
-    return { savedAt: raw.savedAt || '', cookies };
-  } catch {
-    return null;
+// 读登录凭据；加密不可用/解密失败都会返回状态，失败时绝不改动原文件
+function loadSessionInfo(uid) {
+  const id = sanitizeUid(uid);
+  if (!id || isGuestUid(id)) return { status: 'missing' };
+  const dir = path.join(ACCOUNTS_DIR, id);
+  const st = getSessionStore();
+  let r = st.load(dir);
+  if (r.ok && r.legacy && st.encryptionAvailable()) {
+    const mig = st.migrateLegacy(dir);
+    if (mig.ok && mig.migrated) {
+      logApp(`session migrated to encrypted uid=${id}`);
+      const r2 = st.load(dir);
+      if (r2.ok) r = r2;
+    } else if (!mig.ok) {
+      logApp(`session migration skipped uid=${id} reason=${mig.reason}`);
+      if (mig.reason !== 'encryption_unavailable') {
+        recordSessionIssue(id, mig.reason);
+        return { status: mig.reason, protected: true };
+      }
+    }
   }
+  if (r.ok) {
+    const p = r.payload || {};
+    const cookies = Array.isArray(p.cookies) ? p.cookies : [];
+    if (!cookies.length) return { status: 'missing' };
+    securityNotices.delete(id);
+    return {
+      status: r.encrypted ? 'ok' : 'legacy',
+      savedAt: p.savedAt || '',
+      cookies,
+      encrypted: !!r.encrypted,
+    };
+  }
+  if (r.reason === 'missing') return { status: 'missing' };
+  if (r.reason === 'encryption_unavailable') return { status: 'encryption_unavailable' };
+  recordSessionIssue(id, r.reason);
+  return { status: r.reason, protected: true };
+}
+
+function loadSession(uid) {
+  const info = loadSessionInfo(uid);
+  if (info.status === 'ok' || info.status === 'legacy') {
+    return { savedAt: info.savedAt || '', cookies: info.cookies };
+  }
+  return null;
 }
 
 // 本地判断记住的登录态是否还在有效期内（核心 cookie 存在且未过期）；过期的顺手清掉
 function sessionLooksValid(uid) {
-  const sess = loadSession(uid);
-  if (!sess) return false;
-  const core = sess.cookies.filter((c) => c.name === 'sessionid' || c.name === 'sessionid_ss' || c.name === 'sid_tt');
+  const info = loadSessionInfo(uid);
+  if (info.status !== 'ok' && info.status !== 'legacy') return false;
+  const core = info.cookies.filter((c) => c.name === 'sessionid' || c.name === 'sessionid_ss' || c.name === 'sid_tt');
   if (!core.length) return false;
   const now = Date.now() / 1000;
   if (core.every((c) => c.expirationDate && Number(c.expirationDate) < now + 60)) {
-    try {
-      fs.unlinkSync(sessionPath(uid));
-    } catch {}
+    removeSessionFiles(uid);
     logApp(`session expired locally uid=${uid} → removed`);
     return false;
   }
   return true;
+}
+
+function removeSessionFiles(uid) {
+  const id = sanitizeUid(uid);
+  if (!id || isGuestUid(id)) return 0;
+  const removed = getSessionStore().remove(accountDirOf(id));
+  securityNotices.delete(id);
+  return removed.length;
+}
+
+// 启动时迁移所有旧明文凭据并检查加密文件能否解开（只读校验，不改原文件）
+function migrateAllSessions() {
+  let names = [];
+  try {
+    names = fs.readdirSync(ACCOUNTS_DIR);
+  } catch {
+    return;
+  }
+  const st = getSessionStore();
+  if (!st.encryptionAvailable()) {
+    logApp('safeStorage unavailable → encrypted credential storage disabled; plaintext will not be written');
+  }
+  for (const name of names) {
+    const uid = sanitizeUid(name);
+    if (!uid || uid !== name || isGuestUid(uid)) continue;
+    const dir = path.join(ACCOUNTS_DIR, uid);
+    try {
+      if (!fs.statSync(dir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    if (st.hasLegacy(dir)) {
+      const mig = st.migrateLegacy(dir);
+      if (mig.ok && mig.migrated) logApp(`session migrated uid=${uid} → session.enc`);
+      else if (!mig.ok && mig.reason === 'encryption_unavailable') {
+        logApp(`session migration postponed uid=${uid} reason=encryption_unavailable`);
+      } else if (!mig.ok) {
+        recordSessionIssue(uid, mig.reason);
+      }
+    }
+    if (st.hasEncrypted(dir) || st.hasLegacy(dir)) {
+      loadSessionInfo(uid); // 记录解密失败等问题（原文件保持不动）
+    }
+  }
 }
 
 // 设置面板「切换账号」列表：只显示登录 cookie 有效的账号（未登录模式不进列表）
@@ -565,8 +759,19 @@ async function switchToAccount(rawUid) {
     pushState();
     return { ok: true, already: true };
   }
-  const saved = loadSession(uid);
-  if (!saved) return { ok: false, needScan: true };
+  const loaded = loadSessionInfo(uid);
+  const saved =
+    loaded.status === 'ok' || loaded.status === 'legacy'
+      ? { savedAt: loaded.savedAt || '', cookies: loaded.cookies }
+      : null;
+  if (!saved) {
+    return {
+      ok: false,
+      needScan: true,
+      decryptFailed: !!loaded.protected,
+      encryptionUnavailable: loaded.status === 'encryption_unavailable',
+    };
+  }
 
   const verifySes = session.fromPartition('douyin-verify-' + Date.now());
   try {
@@ -575,9 +780,7 @@ async function switchToAccount(rawUid) {
     const info = logged ? await fetchWebUserInfo(verifySes) : null;
     if (!info || sanitizeUid(info.uid) !== uid) {
       // 这份登录态已失效：清掉，让它从列表里消失，下次要重新扫码
-      try {
-        fs.unlinkSync(sessionPath(uid));
-      } catch {}
+      removeSessionFiles(uid);
       logApp(`switch account uid=${uid} session invalid → removed`);
       return { ok: false, needScan: true, expired: true };
     }
@@ -1530,8 +1733,176 @@ function activeSource() {
   return cfg.clientKey && cfg.clientSecret ? 'official' : 'scrape';
 }
 
-function applyPlayResult(play, createTime, title, sourceLabel, extra) {
+// ---------------------------------------------------------------- 提醒 / 里程碑 / 专注模式
+
+let noticeSeq = 0;
+
+// 系统通知不可用（或测试强制关闭）时返回 false，由调用方改成窗内提示
+function systemNotify(title, body) {
+  if (process.env.DOUYIN_WIDGET_NO_NOTIFY === '1') return false;
+  try {
+    if (!Notification || typeof Notification.isSupported !== 'function' || !Notification.isSupported()) return false;
+    const n = new Notification({ title: String(title || ''), body: String(body || ''), silent: false });
+    n.show();
+    return true;
+  } catch (e) {
+    logApp(`system notify failed: ${String((e && e.message) || e)}`);
+    return false;
+  }
+}
+
+function fmtNum(n) {
+  const v = Number(n);
+  return Number.isFinite(v) ? v.toLocaleString('en-US') : '';
+}
+
+function emitNotice(payload) {
+  const p = payload || {};
+  const okSys = systemNotify(p.title || '', p.body || '');
+  const notice = { id: ++noticeSeq, at: Date.now(), ...p, via: okSys ? 'system' : 'inwindow' };
+  lastNotice = notice;
+  if (win && !win.isDestroyed()) win.webContents.send('notice', notice);
+  return notice;
+}
+
+// 播放量跨越里程碑：同一作品同一里程碑只提醒一次（记录在 cfg.milestonesHit）
+function handlePlayMilestones(prev, next) {
+  const p = Number.isFinite(prev) ? prev : null;
+  const n = Number.isFinite(next) ? next : null;
+  if (p == null || n == null) return; // 首次拿到数据只做基线，不补发历史里程碑
+  if (!cfg.milestonesHit || typeof cfg.milestonesHit !== 'object') cfg.milestonesHit = {};
+  const crossed = crossedMilestones(p, n, cfg.milestonesHit);
+  if (!crossed.length) return;
+  const at = Date.now();
+  cfg.milestonesHit = markCrossed(cfg.milestonesHit, crossed, at, n);
+  const top = crossed[crossed.length - 1];
+  logApp(`milestone crossed video=${cfg.videoId} prev=${p} next=${n} milestones=${crossed.join(',')}`);
+  saveCfg();
+  emitNotice({
+    kind: 'milestone',
+    title: `播放突破 ${fmtNum(top)}！`,
+    body: `${String(cfg.title || '你的作品').slice(0, 28)} 已达到 ${fmtNum(n)} 次播放`,
+    milestone: top,
+    milestones: crossed,
+    play: n,
+    videoId: cfg.videoId,
+    accountUid: activeUid,
+    workTitle: cfg.title || '',
+    publishedAt: cfg.publishedAt || '',
+    at,
+  });
+}
+
+// 解析有效播放数：缺失 / 空串 / 布尔 / NaN / 负数一律视为「没有数据」；合法的 0 保留
+function parsePlayCount(v) {
+  if (v == null || typeof v === 'boolean') return null;
+  if (typeof v === 'string' && !v.trim()) return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+// 专注模式汇报：每增 100 次或每小时（按当前作品隔离基线）
+function handleFocusUpdate(nextPlay) {
+  if (!cfg.focusMode) return;
+  const next = parsePlayCount(nextPlay);
+  if (next == null) return; // 缺失数据不设基准，也不当成 0
+  if (!cfg.focusState || cfg.focusState.vid !== cfg.videoId) {
+    cfg.focusState = emptyFocusState(cfg.videoId);
+  }
+  const st = cfg.focusState;
+  const now = Date.now();
+  if (st.lastReportPlay == null || st.basePlay == null) {
+    // 首次有效读数只建立基线，不提醒；保留合法的 0
+    st.basePlay = next;
+    st.lastReportPlay = next;
+    st.lastReportAt = now;
+    saveCfg();
+    return;
+  }
+  if (cfg.focusReport === 'hourly') {
+    if (now - Number(st.lastReportAt || 0) >= 3600 * 1000) {
+      const delta = next - st.lastReportPlay;
+      st.lastReportPlay = next;
+      st.lastReportAt = now;
+      saveCfg();
+      logApp(`focus report hourly play=${next} delta=${delta}`);
+      emitNotice({
+        kind: 'focus',
+        title: '专注汇报 · 每小时',
+        body: `当前播放 ${fmtNum(next)}（这一小时 ${delta >= 0 ? '+' : ''}${fmtNum(delta)}）`,
+        play: next,
+        delta,
+        mode: 'hourly',
+        videoId: cfg.videoId,
+        accountUid: activeUid,
+      });
+    }
+    return;
+  }
+  // 默认：每增 100 次汇报
+  if (next - st.lastReportPlay >= 100) {
+    const delta = next - st.lastReportPlay;
+    st.lastReportPlay = next;
+    st.lastReportAt = now;
+    saveCfg();
+    logApp(`focus report every100 play=${next} delta=${delta}`);
+    emitNotice({
+      kind: 'focus',
+      title: '专注汇报 · 每增 100 次',
+      body: `播放量 ${fmtNum(next)}（+${fmtNum(delta)}）`,
+      play: next,
+      delta,
+      mode: 'every100',
+      videoId: cfg.videoId,
+      accountUid: activeUid,
+    });
+  }
+}
+
+function startFocusTimer() {
+  if (focusTimer) clearInterval(focusTimer);
+  focusTimer = setInterval(() => {
+    if (!cfg.focusMode || cfg.focusReport !== 'hourly') return;
+    if (!cfg.videoId) return;
+    if (cfg.ownerType === 'other' || cfg.playVisible === false) return;
+    // playCount 为 null（换新作品后还没抓到数据）时不能经 Number(null) 变成 0 当成基线
+    const play = parsePlayCount(cfg.playCount);
+    if (play == null) return;
+    handleFocusUpdate(play);
+  }, 60 * 1000);
+}
+
+// ---------------------------------------------------------------- 写回保护
+
+// 抓取开始前记录上下文（账号 + 配置对象 + 视频 + 轮次）；旧响应回来时若上下文已变化就丢弃
+function captureWriteCtx() {
+  return { epoch: stateEpoch, uid: activeUid, cfg, videoId: cfg.videoId };
+}
+
+function isWriteCtxCurrent(ctx) {
+  return !!ctx && ctx.epoch === stateEpoch && ctx.uid === activeUid && ctx.cfg === cfg && ctx.videoId === cfg.videoId;
+}
+
+// 旧请求上下文已失效（换号/换视频）：不写任何数据，若当前视频有变化则另起一次新刷新
+function abortStaleRefresh(ctx) {
+  fetching = false;
+  logApp(`stale refresh discarded (from uid=${ctx.uid} video=${ctx.videoId}; now uid=${activeUid} video=${cfg.videoId})`);
+  if (activeUid !== ctx.uid || cfg !== ctx.cfg || cfg.videoId !== ctx.videoId) {
+    scheduleRefresh();
+    setTimeout(() => {
+      if (!fetching && cfg.videoId) refreshNow();
+    }, 250);
+  }
+  return { ok: false, stale: true };
+}
+
+function applyPlayResult(play, createTime, title, sourceLabel, extra, ctx) {
+  if (ctx && !isWriteCtxCurrent(ctx)) {
+    logApp(`stale result discarded (from uid=${ctx.uid} video=${ctx.videoId}; now uid=${activeUid} video=${cfg.videoId})`);
+    return false;
+  }
   const ex = extra || {};
+  const prevPlay = Number.isFinite(Number(cfg.playCount)) && cfg.playCount != null ? Number(cfg.playCount) : null;
   if (ex.ownerType) cfg.ownerType = ex.ownerType;
   if (ex.authorUid != null) cfg.authorUid = String(ex.authorUid);
   if (ex.digg != null) cfg.diggCount = ex.digg;
@@ -1554,14 +1925,20 @@ function applyPlayResult(play, createTime, title, sourceLabel, extra) {
   }
   const hasData = play != null || (isOther && (cfg.diggCount != null || cfg.collectCount != null));
   if (hasData) {
-    cfg.history.push({ t: Date.now(), play: play != null ? play : null, digg: cfg.diggCount });
-    if (cfg.history.length > 80) cfg.history = cfg.history.slice(-80);
+    cfg.history = appendPoint(cfg.history, buildPoint(cfg, Date.now()));
   }
   if (createTime != null && !cfg.publishedAt) {
     cfg.publishedAt = new Date(createTime * 1000).toISOString();
   }
   if (title && !cfg.title) cfg.title = String(title).slice(0, 60);
   saveCfg();
+  if (!ctx || isWriteCtxCurrent(ctx)) {
+    if (play != null && !isOther) {
+      handlePlayMilestones(prevPlay, play);
+      handleFocusUpdate(play);
+    }
+  }
+  return true;
 }
 
 async function refreshOfficial() {
@@ -1575,6 +1952,7 @@ async function refreshOfficial() {
   }
 
   fetching = true;
+  const ctx = captureWriteCtx();
   lastLog = [];
   setStatus('fetching', '正在通过官方接口抓取…');
 
@@ -1582,6 +1960,7 @@ async function refreshOfficial() {
   try {
     if (!(await ensureToken())) {
       fetching = false;
+      if (!isWriteCtxCurrent(ctx)) return { ok: false, stale: true };
       setStatus('need_auth', '授权已过期，点 ⚙ 重新授权抖音账号');
       scheduleRefresh();
       return { ok: false };
@@ -1592,9 +1971,10 @@ async function refreshOfficial() {
     res = { ok: false, error: '网络错误：' + String((e && e.message) || e) };
   }
   fetching = false;
+  if (!isWriteCtxCurrent(ctx)) return abortStaleRefresh(ctx);
 
   if (res && res.ok) {
-    applyPlayResult(res.play, res.createTime, res.title, '官方接口', { ownerType: 'self' });
+    applyPlayResult(res.play, res.createTime, res.title, '官方接口', { ownerType: 'self' }, ctx);
     try {
       lastLog.push('official play=' + res.play + ' createTime=' + res.createTime);
       writeLog(lastLog);
@@ -1621,11 +2001,14 @@ async function refreshOfficial() {
 
 async function refreshScrape() {
   fetching = true;
+  const ctx = captureWriteCtx();
+  const vid = ctx.videoId;
   lastLog = [];
   const t0 = Date.now();
   let errMsg = '';
   setStatus('fetching', '正在抓取…');
   await refreshWebAccount();
+  if (!isWriteCtxCurrent(ctx)) return abortStaleRefresh(ctx);
 
   // 登录态失效但当前还在某个账号目录：切回未登录模式（guest），改用公开数据继续
   if (!webAcct.loggedIn && activeUid && !isGuestUid(activeUid)) {
@@ -1659,7 +2042,8 @@ async function refreshScrape() {
     if (knownSelf) {
       lastLog.push('== known self → skip public detail first, go creator');
     } else {
-      detail = await fetchPublicDetail(cfg.videoId, 12000);
+      detail = await fetchPublicDetail(vid, 12000);
+      if (!isWriteCtxCurrent(ctx)) return abortStaleRefresh(ctx);
     }
     if (detail) {
       createTime = detail.createTime;
@@ -1679,7 +2063,7 @@ async function refreshScrape() {
           collect: detail.collect,
           share: detail.share,
         };
-        source = 'https://www.douyin.com/video/' + cfg.videoId;
+        source = 'https://www.douyin.com/video/' + vid;
         lastLog.push('== not logged in → public data only (author=' + (authorUid || '?') + ')');
       } else {
         externalDetailFailed = true;
@@ -1702,13 +2086,14 @@ async function refreshScrape() {
           share: detail.share,
         };
       }
-      if (!source) source = 'https://www.douyin.com/video/' + cfg.videoId;
+      if (!source) source = 'https://www.douyin.com/video/' + vid;
     } else if (myUid) {
       // 自己的作品（或归属未知先按自己试）：创作者中心作品列表拿播放量等
       if (ownerType !== 'self') {
         lastLog.push('== owner unknown (myUid=' + (myUid || '?') + ' author=' + (authorUid || '?') + ') → try creator');
       }
-      const r0 = await fetchCreatorWork(cfg.videoId);
+      const r0 = await fetchCreatorWork(vid);
+      if (!isWriteCtxCurrent(ctx)) return abortStaleRefresh(ctx);
       let otherCandidate = false;
       if (r0) {
         if (r0.play != null || r0.createTime != null) {
@@ -1734,7 +2119,8 @@ async function refreshScrape() {
       if (otherCandidate) {
         // 他人作品：公开详情第一次没抓到，短等待再试一次
         lastLog.push('== not in creator work_list → treat as other, retry public detail');
-        const d2 = await fetchPublicDetail(cfg.videoId, 8000);
+        const d2 = await fetchPublicDetail(vid, 8000);
+        if (!isWriteCtxCurrent(ctx)) return abortStaleRefresh(ctx);
         if (d2) {
           if (createTime == null) createTime = d2.createTime;
           if (!title) title = d2.title;
@@ -1747,7 +2133,7 @@ async function refreshScrape() {
             collect: d2.collect,
             share: d2.share,
           };
-          source = 'https://www.douyin.com/video/' + cfg.videoId;
+          source = 'https://www.douyin.com/video/' + vid;
         } else {
           externalDetailFailed = true;
         }
@@ -1756,7 +2142,7 @@ async function refreshScrape() {
       if (!otherCandidate && (play == null || createTime == null || !title)) {
         const r1 = await attemptFetch(
           'https://creator.douyin.com/creator-micro/data-center/content',
-          cfg.videoId,
+          vid,
           22000,
           { scroll: true }
         );
@@ -1772,7 +2158,7 @@ async function refreshScrape() {
         }
       }
       if (!otherCandidate && (play == null || createTime == null || !title)) {
-        const r2 = await attemptFetch('https://www.douyin.com/video/' + cfg.videoId, cfg.videoId, 14000);
+        const r2 = await attemptFetch('https://www.douyin.com/video/' + vid, vid, 14000);
         if (r2) {
           if (r2.needLogin) needLoginHits++;
           if (play == null && r2.play != null) {
@@ -1808,7 +2194,7 @@ async function refreshScrape() {
           collect: detail.collect,
           share: detail.share,
         };
-        source = 'https://www.douyin.com/video/' + cfg.videoId;
+        source = 'https://www.douyin.com/video/' + vid;
         lastLog.push('== creator gave no play count → fallback to public data as other');
       }
     }
@@ -1818,6 +2204,7 @@ async function refreshScrape() {
   }
 
   fetching = false;
+  if (!isWriteCtxCurrent(ctx)) return abortStaleRefresh(ctx);
 
   const ok = ownerType === 'other' ? !!(extra && (extra.digg != null || extra.collect != null)) : play != null;
   if (ownerType) {
@@ -1826,7 +2213,8 @@ async function refreshScrape() {
       createTime,
       title,
       ownerType === 'other' ? '公开页面' : /creator\.douyin/.test(source) ? '创作者中心' : '抖音网页',
-      extra
+      extra,
+      ctx
     );
   } else {
     saveCfg();
@@ -1959,14 +2347,53 @@ function expandWindow(expanded) {
 
 ipcMain.handle('get-state', () => publicState());
 
+// 仅保存统计点和已提醒的里程碑。每个账号单独存放，不并行刷新旧作品。
+function archivePath(id) {
+  if (!/^\d+$/.test(String(id))) throw new Error('无效作品 ID');
+  return path.join(acctDir, 'works', String(id) + '.json');
+}
+
+function prepareWorkSwitch(id) {
+  const target = archivePath(id);
+  let restored = { history: [], milestonesHit: {} };
+  if (fs.existsSync(target)) {
+    const data = JSON.parse(fs.readFileSync(target, 'utf8'));
+    if (data.videoId !== id || !Array.isArray(data.history)) throw new Error('作品历史异常');
+    restored = {
+      history: normalizeHistory(data.history, id).filter(h => h.vid === id),
+      milestonesHit: data.milestonesHit || {},
+    };
+  }
+  if (cfg.videoId) {
+    const { videoId, history, milestonesHit } = cfg;
+    atomicWriteFile(archivePath(videoId), JSON.stringify({ videoId, history, milestonesHit }));
+  }
+  return restored;
+}
+
 ipcMain.handle('save-video', async (_e, payload) => {
   const { videoUrl, publishedAt, auto, refreshMinutes } = payload || {};
+  const entryCtx = captureWriteCtx();
   if (typeof videoUrl === 'string') {
-    cfg.videoUrl = videoUrl.trim();
-    const resolved = await resolveShortLink(cfg.videoUrl);
-    const id = extractVideoId(resolved) || extractVideoId(cfg.videoUrl);
-    if (id && id !== cfg.videoId) {
-      // 换了视频：发布时间/播放量等清空，交给抓取自动读
+    const nextUrl = videoUrl.trim();
+    const resolved = await resolveShortLink(nextUrl);
+    if (!isWriteCtxCurrent(entryCtx)) {
+      return { ok: false, stale: true, state: publicState() };
+    }
+    // 先校验能否识别出视频 ID，通过前不改任何配置：无效链接不混存新 URL 与旧作品 ID
+    const id = extractVideoId(resolved) || extractVideoId(nextUrl);
+    if (!id) {
+      logApp('save-video rejected: no video id in link, original config kept');
+      return { ok: false, invalidLink: true, error: '没识别到视频链接，请检查后重试', state: publicState() };
+    }
+    if (id !== cfg.videoId) {
+      let restored;
+      try {
+        restored = prepareWorkSwitch(id);
+      } catch {
+        return { ok: false, archiveError: true, error: '无法保存或读取历史，已取消切换', state: publicState() };
+      }
+      // 换了视频：发布时间/播放量等清空，交给抓取自动读；里程碑/专注基线/历史按新作品重新开始
       cfg.videoId = id;
       cfg.publishedAt = '';
       cfg.title = '';
@@ -1977,13 +2404,16 @@ ipcMain.handle('save-video', async (_e, payload) => {
       cfg.commentCount = null;
       cfg.collectCount = null;
       cfg.shareCount = null;
+      cfg.followerCount = null;
       cfg.ownerType = '';
       cfg.authorUid = '';
       cfg.playVisible = true;
-      cfg.history = [];
-    } else if (id) {
-      cfg.videoId = id;
+      cfg.history = restored.history;
+      cfg.milestonesHit = restored.milestonesHit;
+      cfg.focusState = emptyFocusState(id);
+      stateEpoch++;
     }
+    cfg.videoUrl = nextUrl;
   }
   if (typeof publishedAt === 'string') {
     cfg.publishedAt = publishedAt ? new Date(publishedAt).toISOString() : '';
@@ -2010,15 +2440,81 @@ ipcMain.handle('set-metrics', (_e, payload) => {
 ipcMain.handle('manual-play', (_e, n) => {
   const v = Number(n);
   if (!Number.isFinite(v) || v < 0) return publicState();
+  const prevPlay = cfg.playCount != null && Number.isFinite(Number(cfg.playCount)) ? Number(cfg.playCount) : null;
+  stateEpoch++; // 手动改数后，之前在路上的抓取结果作废，避免旧数据覆盖
   cfg.playCount = Math.round(v);
   cfg.playUpdatedAt = Date.now();
   cfg.playSource = '手动填写';
-  cfg.history.push({ t: Date.now(), play: cfg.playCount });
-  if (cfg.history.length > 80) cfg.history = cfg.history.slice(-80);
+  cfg.history = appendPoint(cfg.history, buildPoint(cfg, Date.now()));
   saveCfg();
   setStatus('ok', '');
   scheduleRefresh();
+  handlePlayMilestones(prevPlay, cfg.playCount);
+  handleFocusUpdate(cfg.playCount);
   return publicState();
+});
+
+ipcMain.handle('get-trend', (_e, metric) => {
+  const m = String(metric || '');
+  const points = seriesForMetric(cfg.history, cfg.videoId, m);
+  return {
+    accountUid: activeUid,
+    videoId: cfg.videoId,
+    metric: m,
+    points,
+    limit: HISTORY_LIMIT,
+    generatedAt: Date.now(),
+  };
+});
+
+ipcMain.handle('set-focus', (_e, payload) => {
+  const p = payload || {};
+  const wasOn = !!cfg.focusMode;
+  const prevReport = cfg.focusReport === 'hourly' ? 'hourly' : 'every100';
+  if (typeof p.on === 'boolean') cfg.focusMode = p.on;
+  if (p.report === 'every100' || p.report === 'hourly') cfg.focusReport = p.report;
+  const play = cfg.ownerType !== 'other' ? parsePlayCount(cfg.playCount) : null;
+  if (
+    cfg.focusMode &&
+    (!wasOn || prevReport !== cfg.focusReport || !cfg.focusState || cfg.focusState.vid !== (cfg.videoId || ''))
+  ) {
+    cfg.focusState = { vid: cfg.videoId || '', basePlay: play, lastReportPlay: play, lastReportAt: Date.now() };
+  }
+  saveCfg();
+  pushState();
+  return publicState();
+});
+
+ipcMain.handle('save-milestone-card', (_e, payload) => {
+  const p = payload || {};
+  const dataUrl = String(p.dataUrl || '');
+  const m = /^data:image\/png;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+  if (!m) return { ok: false, error: '图片数据无效' };
+  let buf = null;
+  try {
+    buf = Buffer.from(m[1], 'base64');
+  } catch {
+    return { ok: false, error: '图片数据无效' };
+  }
+  if (!buf || !buf.length) return { ok: false, error: '图片数据为空' };
+  if (buf.length > 12 * 1024 * 1024) return { ok: false, error: '图片太大' };
+  const vid = sanitizeUid(p.videoId || '');
+  if (!vid || vid !== String(cfg.videoId || '')) {
+    return { ok: false, error: '作品已切换，请重新打开纪念卡' };
+  }
+  const ms = Number(p.milestone);
+  if (!Number.isFinite(ms) || ms <= 0) return { ok: false, error: '里程碑数值无效' };
+  try {
+    const dir = path.join(acctDir, 'cards');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `milestone-${Math.round(ms)}-${vid}-${Date.now()}.png`);
+    atomicWriteFile(file, buf, 0o644);
+    logApp(`milestone card saved video=${vid} milestone=${Math.round(ms)} file=${path.basename(file)}`);
+    return { ok: true, path: file };
+  } catch (e) {
+    logApp(`milestone card save failed: ${String((e && e.message) || e)}`);
+    return { ok: false, error: '保存失败' };
+  }
 });
 
 ipcMain.handle('refresh', async () => {
@@ -2057,14 +2553,11 @@ ipcMain.handle('logout', async () => {
       storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers', 'websql'],
     });
   } catch {}
-  // 只清当前账号记住的登录态；其他账号的 session.json 保留，还能点按切换
+  // 只清当前账号记住的登录态；其他账号的凭据保留，还能点按切换
   let removedSession = 0;
   if (exiting) {
     try {
-      if (fs.existsSync(sessionPath(cur))) {
-        fs.unlinkSync(sessionPath(cur));
-        removedSession = 1;
-      }
+      removedSession = removeSessionFiles(cur) > 0 ? 1 : 0;
     } catch {}
   }
   webAcct = { loggedIn: false, nickname: '', uid: '' };
@@ -2173,13 +2666,31 @@ ipcMain.handle('open-external', (_e, url) => {
 app.whenReady().then(async () => {
   logApp(`start v${app.getVersion()} packaged=${app.isPackaged} argv=${process.argv.slice(1).join(' ')}`);
   const shotPath = process.env.WIDGET_SHOT;
+  // 先把旧的明文 session.json 原子迁移成 safeStorage 加密的 session.enc，并检查能否解密
+  migrateAllSessions();
   // 启动时若当前停在某个账号目录但其实没登录：切回未登录模式（guest），让未登录也能看公开数据
   if (!shotPath && activeUid && !isGuestUid(activeUid) && !(await hasLogin())) {
     logApp(`startup not logged in → switch to guest (was ${activeUid})`);
     await switchAccount(GUEST_UID);
   }
   createWindow();
+  win.webContents.once('did-finish-load', () => {
+    const warning = currentSecurityWarning();
+    if (warning) {
+      if (win && !win.isDestroyed()) {
+        win.webContents.send('notice', {
+          id: ++noticeSeq,
+          at: Date.now(),
+          kind: 'security',
+          title: '登录信息提示',
+          body: warning,
+          via: 'inwindow',
+        });
+      }
+    }
+  });
   scheduleRefresh();
+  startFocusTimer();
   refreshWebAccount();
   if (!shotPath && activeUid && !isGuestUid(activeUid)) saveSession(activeUid);
 
@@ -2255,4 +2766,5 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   if (loginPoll) clearInterval(loginPoll);
   if (refreshTimer) clearInterval(refreshTimer);
+  if (focusTimer) clearInterval(focusTimer);
 });

@@ -14,6 +14,7 @@
         <div class="brand">
           <img src="icon.png" class="logo" alt="" />
           <span class="brand-text">抖音视频</span>
+          <span id="focus-tag" class="focus-tag" hidden>专注模式</span>
         </div>
         <div class="actions">
           <button id="btn-refresh" class="icon-btn" title="立即刷新播放量" aria-label="刷新">↻</button>
@@ -22,10 +23,10 @@
       </header>
 
       <div class="hero">
-        <div class="plays">
+        <button id="play-trend-btn" class="plays plays-btn" type="button" title="点击查看最近 1000 个采样点的趋势">
           <span id="play" class="play-num">—</span>
           <span id="play-unit" class="play-unit">次播放</span>
-        </div>
+        </button>
         <div class="duration">
           <span id="since" class="since">等待抓取发布时间…</span>
           <span id="delta" class="delta"></span>
@@ -33,18 +34,18 @@
       </div>
 
       <div class="metrics" id="metrics">
-        <div class="metric" id="cell-digg">
+        <button class="metric" id="cell-digg" type="button" title="点击查看趋势">
           <span id="m-digg" class="m-num">—</span>
           <span id="lbl-slot1" class="m-label">点赞</span>
-        </div>
-        <div class="metric" id="cell-comment">
+        </button>
+        <button class="metric" id="cell-comment" type="button" title="点击查看趋势">
           <span id="m-comment" class="m-num">—</span>
           <span id="lbl-slot2" class="m-label">评论</span>
-        </div>
-        <div class="metric" id="cell-fans">
+        </button>
+        <button class="metric" id="cell-fans" type="button" title="点击查看趋势">
           <span id="m-fans" class="m-num">—</span>
           <span id="lbl-slot3" class="m-label">粉丝</span>
-        </div>
+        </button>
       </div>
 
       <div class="foot">
@@ -78,6 +79,7 @@
           <button id="btn-logout" class="btn btn-ghost" disabled>退出</button>
         </div>
         <div id="acct-list" class="acct-list" hidden></div>
+        <div id="security-warn" class="warn-box" hidden></div>
       </div>
 
       <div class="section">
@@ -97,6 +99,22 @@
           </label>
         </div>
         <div class="hint">不勾选的项目不会显示在小窗上（数据仍会抓取）</div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">专注模式</div>
+        <div class="field-row">
+          <label class="switch">
+            <input id="f-focus" type="checkbox" />
+            <span class="slider"></span>
+            <span class="switch-label">隐藏数字</span>
+          </label>
+          <select id="f-focus-report" class="select">
+            <option value="every100">每增 100 次汇报</option>
+            <option value="hourly">每小时汇报</option>
+          </select>
+        </div>
+        <div class="hint">开启后小窗不显示数字；到点用系统通知汇报，通知不可用时在窗内提示</div>
       </div>
 
       <div class="field-row">
@@ -127,6 +145,32 @@
         <button id="btn-quit" class="link-btn">退出小窗</button>
       </div>
     </div>
+
+    <!-- ============ 趋势面板 ============ -->
+    <div id="trend">
+      <div class="set-head">
+        <span class="set-title" id="trend-title">播放趋势</span>
+        <button id="btn-close-trend" class="icon-btn" aria-label="关闭">✕</button>
+      </div>
+      <div id="trend-tabs" class="trend-tabs"></div>
+      <div id="trend-chart" class="trend-chart"></div>
+      <div id="trend-stats" class="trend-stats"></div>
+      <div class="hint" id="trend-hint">最多 1000 个采样点 · 仅当前账号当前作品该指标</div>
+    </div>
+
+    <!-- ============ 窗内提示 ============ -->
+    <div id="milestone-banner" class="milestone-banner" hidden>
+      <div class="ms-ico">★</div>
+      <div class="ms-text">
+        <span id="ms-title" class="ms-title"></span>
+        <span id="ms-sub" class="ms-sub"></span>
+      </div>
+      <div class="ms-actions">
+        <button id="btn-save-card" class="btn-mini" type="button">纪念卡</button>
+        <button id="btn-ms-close" class="icon-btn" type="button" aria-label="关闭">✕</button>
+      </div>
+    </div>
+    <div id="toast" class="toast" hidden></div>
   </div>
 
   <script src="renderer.js"></script>
