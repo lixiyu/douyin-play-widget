@@ -28,6 +28,9 @@ const CARD_H_EXPANDED = 720;
 
 // ---------------------------------------------------------------- config
 
+// 这个应用只抓数据不播放视频：禁止内嵌页面自动播放音视频，避免抓取/登录窗口突然出声
+app.commandLine.appendSwitch('autoplay-policy', 'document-user-activation-required');
+
 // screenshot/test mode uses an isolated profile so it can run beside the real app
 if (process.env.WIDGET_SHOT) {
   app.setPath('userData', path.join(os.tmpdir(), 'douyin-widget-shot'));
@@ -627,6 +630,7 @@ async function openLoginWindow() {
   try {
     loginWin.center();
   } catch {}
+  loginWin.webContents.setAudioMuted(true);
   loginWin.loadURL('https://creator.douyin.com/').catch(() => {});
   loginWin.on('closed', () => {
     loginWin = null;
@@ -1451,7 +1455,8 @@ async function startAuth() {
   u.searchParams.set('state', state);
 
   if (authWin && !authWin.isDestroyed()) {
-    authWin.loadURL(u.toString()).catch(() => {});
+    authWin.webContents.setAudioMuted(true);
+  authWin.loadURL(u.toString()).catch(() => {});
     authWin.show();
     authWin.focus();
     return { ok: true };
@@ -1464,6 +1469,7 @@ async function startAuth() {
     alwaysOnTop: true,
     webPreferences: { partition: 'persist:douyin-open', contextIsolation: true },
   });
+  authWin.webContents.setAudioMuted(true);
   authWin.loadURL(u.toString()).catch(() => {});
 
   const grab = (event, url) => {
@@ -1924,6 +1930,7 @@ function createWindow() {
 
   win.setAlwaysOnTop(true, 'floating');
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  win.webContents.setAudioMuted(true);
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
   win.once('ready-to-show', () => {
     win.showInactive();

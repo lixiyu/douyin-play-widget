@@ -1,7 +1,7 @@
 {
   "name": "douyin-play-widget",
   "productName": "DouyinWidget",
-  "version": "1.7.6",
+  "version": "1.7.7",
   "private": true,
   "main": "main.js",
   "scripts": {
