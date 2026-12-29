@@ -11,6 +11,7 @@ const el = {
   playBtn: $('play-trend-btn'),
   playUnit: $('play-unit'),
   focusTag: $('focus-tag'),
+  currentTitle: $('current-title'),
   delta: $('delta'),
   metrics: $('metrics'),
   cellDigg: $('cell-digg'),
@@ -30,6 +31,8 @@ const el = {
   dot: $('status-dot'),
   statusText: $('status-text'),
   btnRefresh: $('btn-refresh'),
+  btnAnalysis: $('btn-analysis'),
+  fAnalysisBrowser: $('f-analysis-browser'),
   btnSettings: $('btn-settings'),
   btnCloseSettings: $('btn-close-settings'),
   btnCloseTrend: $('btn-close-trend'),
@@ -167,10 +170,33 @@ function primaryValueOf(h, other) {
   if (!h) return null;
   return other ? (h.digg != null ? h.digg : null) : (h.play != null ? h.play : null);
 }
+// Compact elapsed duration between the same two valid metric points used for the delta.
+function fmtRefreshSpan(previous, latest, now = Date.now()) {
+  if (![previous, latest, now].every(Number.isFinite) || previous <= 0 ||
+      latest <= previous || latest > now) return '';
+  const seconds = Math.floor((latest - previous) / 1000);
+  if (seconds < 1) return '<1秒';
+  if (seconds < 60) return `${seconds}秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}分`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}小时${minutes % 60 ? (minutes % 60) + '分' : ''}`;
+  const days = Math.floor(hours / 24);
+  if (days > 999) return '>999天';
+  return `${days}天${hours % 24 ? (hours % 24) + '小时' : ''}`;
+}
 
 function renderStats() {
   if (!state) return;
   const other = state.ownerType === 'other';
+  const title = String(state.title || '').trim() || (state.videoId ? '当前作品' : '抖音视频');
+  el.currentTitle.textContent = title;
+  el.currentTitle.title = title;
+  const browserLabel = (state.analysisBrowsers || []).find(b=>b.id === state.analysisBrowser)?.label || '系统默认浏览器';
+  const analysisLabel = state.ownerType === 'self' && /^\d{15,22}$/.test(String(state.videoId || ''))
+    ? '打开当前作品的官方数据分析（' + browserLabel + '）' : '打开创作者中心数据列表（' + browserLabel + '）';
+  el.btnAnalysis.title = analysisLabel;
+  el.btnAnalysis.setAttribute('aria-label', '分析：' + analysisLabel);
   const focus = !!state.focusMode;
   el.focusTag.hidden = !focus;
   // 大字主指标：自己的作品是播放量；他人作品公开侧没有播放量，改显示点赞数
@@ -230,13 +256,18 @@ function renderStats() {
   const hist = (Array.isArray(state.history) ? state.history : []).filter(
     (h) => h && h.t >= sessionStart && (!h.vid || h.vid === state.videoId)
   );
-  const vals = hist.map((h) => primaryValueOf(h, other)).filter((v) => v != null);
-  let diff = 0;
-  if (vals.length >= 2) diff = vals[vals.length - 1] - vals[vals.length - 2];
+  const points = hist.map((h) => ({ value: primaryValueOf(h, other), time: h.t }))
+    .filter((p) => p.value != null);
+  const prev = points[points.length - 2];
+  const latest = points[points.length - 1];
+  const diff = prev && latest ? latest.value - prev.value : 0;
   if (!focus && diff > 0) {
-    el.delta.textContent = `较上次 +${fmtCount(diff)}`;
+    const span = fmtRefreshSpan(prev.time, latest.time);
+    el.delta.textContent = `较上次 +${fmtCount(diff)}${span ? ' · ' + span : ''}`;
+    el.delta.title = span ? '两次有效采样之间的时间：' + span : '';
   } else {
     el.delta.textContent = '';
+    el.delta.title = '';
   }
   el.delta.className = 'delta';
 }
@@ -281,6 +312,7 @@ function renderStatus() {
   }
   el.dot.className = 'dot ' + st.kind;
   el.statusText.textContent = text;
+  el.statusText.title = text;
   el.btnRefresh.classList.toggle('spin', st.kind === 'fetching');
 }
 
@@ -294,7 +326,12 @@ function renderWebAcct() {
     if (el.acctList) el.acctList.hidden = true;
     return;
   }
-  if (state.webLoggedIn) {
+  if (state.webAuthState === 'unknown' || state.webAuthState === 'required') {
+    const label = state.webAuthState === 'required' ? '创作者中心需登录' : '登录状态待确认';
+    el.webAcctText.textContent = state.webNickname ? label + '：' + state.webNickname : label;
+    el.webAcctRow.classList.remove('online');
+    el.webAcctDot.className = 'dot need_login';
+  } else if (state.webLoggedIn) {
     el.webAcctText.textContent = state.webNickname ? `已登录：${state.webNickname}` : '已登录抖音网页';
     el.webAcctRow.classList.add('online');
     el.webAcctDot.className = 'dot ok';
@@ -304,7 +341,7 @@ function renderWebAcct() {
     el.webAcctDot.className = 'dot need_login';
   }
   if (el.acctList) el.acctList.hidden = !acctListOpen;
-  if (el.btnLogout) el.btnLogout.disabled = !state.webLoggedIn;
+  if (el.btnLogout) el.btnLogout.disabled = !state.accountUid || state.accountUid === 'guest';
 }
 
 // ------------------------------------------------------------ 切换账号列表
@@ -341,7 +378,7 @@ function relistAccounts() {
 }
 
 async function logoutCurrent() {
-  if (acctBusy || !state || !state.webLoggedIn) return;
+  if (acctBusy || !state || !state.accountUid || state.accountUid === 'guest') return;
   const name = state.webNickname || '当前账号';
   if (
     !window.confirm(
@@ -410,6 +447,8 @@ async function pickAccount(a) {
       acctListOpen = false;
     } else if (res && res.needScan) {
       window.widget.login();
+    } else if (res && res.error === 'verification_unknown') {
+      showToast('账号暂时无法验证，已保留登录信息，请稍后重试', 4000);
     }
   } finally {
     acctBusy = false;
@@ -850,7 +889,7 @@ async function loadMyWorks() {
   el.btnReloadWorks.disabled = true;
   if (state && state.worksAccountBusy) { el.myWorkStatus.textContent = '正在切换账号…'; return; }
   if (!state || !state.webAcctReady) { el.myWorkStatus.textContent = '正在检查登录状态…'; return; }
-  if (!state.webLoggedIn) { el.myWorkStatus.textContent = '请先登录抖音；也可手动填写视频链接'; return; }
+  if (!state.webLoggedIn) { el.myWorkStatus.textContent = state.webAuthState === 'unknown' ? '登录状态暂无法确认，请刷新重试' : '请先登录抖音；也可手动填写视频链接'; if(state.webAuthState==='unknown') el.btnReloadWorks.disabled=false; return; }
   const hadList = myWorks.length > 0;
   el.myWorkStatus.textContent = hadList ? '正在刷新作品列表，保留上次结果…' : '正在读取作品列表…';
   const retain = text => { el.myWorkStatus.textContent = text + (hadList ? '，保留上次列表' : ''); };
@@ -866,14 +905,14 @@ async function loadMyWorks() {
       renderMyWorks();
       el.myWorkStatus.textContent = myWorks.length ? `共 ${myWorks.length} 条作品，选中即切换并抓取` : '当前账号暂无已发布作品';
     } else if (hadList) {
-      retain('刷新未完成，可重试');
+      retain(out?.error === 'access_denied' || out?.error === 'platform_error' ? '创作者中心暂不可访问，可重试' : '刷新未完成，可重试');
     } else if (Array.isArray(out && out.works) && out.works.length) {
       myWorks = out.works;
       myWorksSelected = myWorks.find(w => w.videoUrl === el.fUrl.value.trim())?.videoUrl || '';
       renderMyWorks();
       el.myWorkStatus.textContent = `已读取 ${myWorks.length} 条，列表不完整，可刷新重试`;
     } else {
-      const errors = {account_changed:'账号已改变，请刷新', account_changing:'正在切换账号，请稍候', checking_login:'正在检查登录状态'};
+      const errors = {account_changed:'账号已改变，请刷新', account_changing:'正在切换账号，请稍候', checking_login:'正在检查登录状态',access_denied:'创作者中心暂不可访问',platform_error:'创作者中心暂不可访问',timeout:'读取超时，请重试'};
       retain(errors[out && out.error] || '读取作品失败，请刷新重试');
     }
   } catch {
@@ -894,6 +933,9 @@ function fillSettings() {
   el.fFocus.checked = !!state.focusMode;
   el.fFocusReport.value = state.focusReport === 'hourly' ? 'hourly' : 'every100';
   el.fLoginItem.checked = !!state.openAtLogin;
+  const browsers = state.analysisBrowsers || [{id:'default',label:'系统默认浏览器'}];
+  el.fAnalysisBrowser.replaceChildren(...browsers.map(b=>new Option(b.label,b.id)));
+  el.fAnalysisBrowser.value = browsers.some(b=>b.id === state.analysisBrowser) ? state.analysisBrowser : 'default';
 }
 
 function openSettings() {
@@ -943,6 +985,21 @@ el.btnRefresh.addEventListener('click', async () => {
   await window.widget.refresh();
 });
 
+el.btnAnalysis.addEventListener('click', async () => {
+  if (el.btnAnalysis.disabled) return;
+  el.btnAnalysis.disabled = true;
+  el.btnAnalysis.textContent = '打开中…';
+  try {
+    const r = await window.widget.openCreatorAnalysis();
+    if (!r?.ok) showToast(r?.error === 'account_changed' ? '正在切换账号，请稍后重试' : '官方数据分析暂时无法打开，请重试', 4000);
+    else if (r.fallback) showToast('所选浏览器不在，已用系统默认浏览器打开', 4000);
+  } catch {
+    showToast('官方数据分析暂时无法打开，请重试', 4000);
+  } finally {
+    el.btnAnalysis.disabled = false;
+    el.btnAnalysis.textContent = '分析';
+  }
+});
 el.btnSettings.addEventListener('click', openSettings);
 el.btnCloseSettings.addEventListener('click', closeSettings);
 el.btnReloadWorks.addEventListener('click', loadMyWorks);
@@ -1071,6 +1128,15 @@ el.fInterval.addEventListener('change', async () => {
     state = st;
     renderAll();
   }
+});
+
+el.fAnalysisBrowser.addEventListener('change', async () => {
+  el.fAnalysisBrowser.disabled = true;
+  try {
+    const st = await window.widget.setAnalysisBrowser(el.fAnalysisBrowser.value);
+    if (st) { state = st; renderAll(); }
+  } catch { showToast('浏览器设置保存失败，请重试', 4000); }
+  finally { el.fAnalysisBrowser.disabled = false; }
 });
 
 el.fLoginItem.addEventListener('change', async () => {

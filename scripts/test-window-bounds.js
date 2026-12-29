@@ -1,0 +1,10 @@
+'use strict';
+const assert = require('node:assert/strict');
+const { fitWindowBounds } = require('../lib/window-bounds');
+const secondary = { x:-193,y:-1050,width:1440,height:900 };
+assert.deepEqual(fitWindowBounds({x:-193,y:-1050,width:320,height:222},secondary),{x:-193,y:-1050,width:320,height:222});
+const primary={x:0,y:33,width:1440,height:890};
+assert.deepEqual(fitWindowBounds({x:1100,y:701,width:320,height:720},primary),{x:1100,y:203,width:320,height:720});
+assert.deepEqual(fitWindowBounds({x:1400,y:900,width:320,height:720},primary),{x:1120,y:203,width:320,height:720});
+assert.deepEqual(fitWindowBounds({x:0,y:0,width:320,height:720},{x:0,y:20,width:300,height:550}),{x:0,y:20,width:300,height:550});
+console.log('PASS: secondary display negative coordinates, bottom expansion, offscreen recovery, short display');

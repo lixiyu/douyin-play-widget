@@ -33,5 +33,12 @@ VERSION="$(node -p 'require(process.argv[1]).version' "$ROOT/package.json")"
 plutil -replace CFBundleShortVersionString -string "$VERSION" Info.plist
 plutil -replace CFBundleVersion -string "$VERSION" Info.plist
 
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1
+# 本机专用签名身份存在时复用；其他机器仍可用临时签名。
+SIGN_IDENTITY="${DOUYIN_SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_IDENTITY" ]]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning | awk '/"DouyinWidget Local Code Signing"/{print $2; exit}')"
+fi
+if [[ -z "$SIGN_IDENTITY" ]]; then SIGN_IDENTITY="-"; fi
+codesign --force --deep --sign "$SIGN_IDENTITY" "$APP"
+codesign --verify --deep --strict "$APP"
 echo "built: $APP"

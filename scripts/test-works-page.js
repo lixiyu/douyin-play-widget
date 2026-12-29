@@ -59,6 +59,13 @@ app.whenReady().then(async()=>{
     assert.ok(logs.some(l=>l.includes('stage=execute')&&l.includes('result=execution_failed')));
     assert.equal(logs.join(' ').includes('secret exception'),false);
 
+    // Platform refusal (code 8) is not login expiry and is not blindly retried.
+    evaluations=0;
+    out=await executeOwnWorksPage(async()=>{evaluations++;return {ok:false,complete:false,error:'platform_error',pages:0,works:[]}},m=>logs.push(m),{waitMs:5000,backoff:async()=>{}});
+    assert.equal(evaluations,1);
+    assert.equal(out.error,'platform_error');
+    assert.ok(logs.some(l=>l.includes('result=platform_error')));
+
     mode='partial';
     const before=cursors.length;
     out=await executeOwnWorksPage(execute,m=>logs.push(m),{waitMs:5000,backoff:async()=>{}});

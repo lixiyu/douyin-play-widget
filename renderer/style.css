@@ -62,6 +62,9 @@ body {
   display: flex;
   align-items: center;
   gap: 7px;
+  min-width: 0;
+  flex: 1;
+  margin-right: 6px;
 }
 
 .logo {
@@ -69,6 +72,7 @@ body {
   height: 16px;
   border-radius: 4px;
   display: block;
+  flex-shrink: 0;
 }
 
 .brand-text {
@@ -76,11 +80,16 @@ body {
   font-weight: 600;
   letter-spacing: 0.4px;
   color: var(--muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .actions {
   display: flex;
   gap: 2px;
+  flex-shrink: 0;
   -webkit-app-region: no-drag;
 }
 
@@ -99,6 +108,14 @@ body {
   justify-content: center;
   transition: background 0.15s, color 0.15s;
 }
+
+.analysis-btn {
+  width: auto;
+  min-width: 36px;
+  padding: 0 5px;
+  font-size: 11px;
+}
+.analysis-btn:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
 
 .icon-btn:hover {
   background: rgba(255, 255, 255, 0.1);
@@ -152,6 +169,7 @@ body {
 }
 
 .focus-tag {
+  flex-shrink: 0;
   font-size: 9px;
   font-weight: 600;
   color: var(--accent);

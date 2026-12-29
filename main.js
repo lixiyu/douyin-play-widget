@@ -6,10 +6,15 @@ const fs = require('node:fs');
 const os = require('node:os');
 const http = require('node:http');
 const crypto = require('node:crypto');
+const { execFile } = require('node:child_process');
 const { HISTORY_LIMIT, normalizeHistory, buildPoint, appendPoint, seriesForMetric, METRIC_KEYS } = require('./lib/trend');
 const { crossedMilestones, markCrossed } = require('./lib/milestone');
 const { createSessionStore, atomicWriteFile } = require('./lib/secure-store');
 const { startCliServer, createCliDispatcher } = require('./lib/cli-control');
+const { openCreatorAnalysis, installedBrowsers } = require('./lib/creator-analysis');
+const { fitWindowBounds } = require('./lib/window-bounds');
+const { probeCookiePresence, probeCreatorIdentity, classifyCreatorError, isExplicitCreatorLoginUrl } = require('./lib/creator-auth');
+const { protectScrapeSession, protectScrapeWindow } = require('./lib/scrape-safety');
 const { buildOwnWorksPageScript, executeOwnWorksPage, failOwnWorks, errorKind, createOwnWorksService } = require('./lib/own-works');
 
 const DATA_DIR = path.join(os.homedir(), '.douyin-widget');
@@ -156,7 +161,7 @@ let cfg = { ...DEFAULT_CFG };
 let activeUid = '';
 let acctDir = DATA_DIR;
 let cfgPath = LEGACY_CONFIG_PATH;
-let appState = { activeUid: '', bounds: null, openAtLogin: false };
+let appState = { activeUid: '', bounds: null, openAtLogin: false, analysisBrowser: 'default' };
 
 function readAppState() {
   try {
@@ -165,9 +170,10 @@ function readAppState() {
       activeUid: sanitizeUid(raw.activeUid),
       bounds: raw.bounds || null,
       openAtLogin: !!raw.openAtLogin,
+      analysisBrowser: typeof raw.analysisBrowser === 'string' ? raw.analysisBrowser : 'default',
     };
   } catch {
-    return { activeUid: '', bounds: null, openAtLogin: false };
+    return { activeUid: '', bounds: null, openAtLogin: false, analysisBrowser: 'default' };
   }
 }
 
@@ -220,6 +226,7 @@ let lastLog = [];
 // 网页抓取的登录账号（用于设置面板显示“已登录：昵称”）
 let webAcct = { loggedIn: false, nickname: '', uid: '' };
 let webAcctReady = false;
+let webAuthState = 'unknown';
 // 数据写回保护：换账号/换视频/新一轮刷新都会让旧请求的上下文失效，旧响应直接丢弃
 let stateEpoch = 0;
 let lastNotice = null;
@@ -264,6 +271,8 @@ function publicState() {
     historyCount: cfg.history.length,
     sessionStart: SESSION_START,
     openAtLogin: !!cfg.openAtLogin,
+    analysisBrowser: appState.analysisBrowser || 'default',
+    analysisBrowsers: installedBrowsers().map(({id,label})=>({id,label})),
     // 身份与安全提示（渲染端用来隔离趋势数据、显示凭据问题）
     accountUid: activeUid,
     worksAccountRevision,
@@ -277,6 +286,7 @@ function publicState() {
     fetching,
     // 网页抓取登录态
     webAcctReady,
+    webAuthState,
     webLoggedIn: webAcct.loggedIn,
     webNickname: webAcct.nickname,
     // 官方接口已弃用，不再持有任何凭证
@@ -358,35 +368,27 @@ async function resolveShortLink(input) {
 
 // ---------------------------------------------------------------- login
 
-async function hasLogin(ses) {
-  const s = ses || session.fromPartition(PARTITION);
-  try {
-    const cs = await s.cookies.get({});
-    const names = new Set(['sessionid', 'sessionid_ss', 'sid_tt']);
-    return cs.some((c) => names.has(c.name) && /(^|\.)douyin\.com$/.test(String(c.domain || '').replace(/^\./, '.')));
-  } catch {
-    return false;
-  }
+async function cookiePresence(ses) {
+  const current = ses || session.fromPartition(PARTITION);
+  return probeCookiePresence(() => current.cookies.get({}));
 }
 
-// 取登录账号信息（uid + 昵称），同 session 自动带 cookie
+async function hasLogin(ses) {
+  return (await cookiePresence(ses)) === 'present';
+}
+
+async function probeWebUserInfo(ses, expectedUid) {
+  const current = ses || session.fromPartition(PARTITION);
+  return probeCreatorIdentity(signal => current.fetch('https://creator.douyin.com/web/api/media/user/info/', {
+    method: 'GET', signal,
+    headers: { accept: 'application/json', referer: 'https://creator.douyin.com/', 'User-Agent': UA },
+  }), { expectedUid });
+}
+
+// 扫码窗口仍使用原有信息接口；错误只影响当前验证，不删除保存的凭据。
 async function fetchWebUserInfo(ses) {
-  const s = ses || session.fromPartition(PARTITION);
-  try {
-    const res = await s.fetch('https://creator.douyin.com/web/api/media/user/info/', {
-      method: 'GET',
-      headers: { accept: 'application/json', referer: 'https://creator.douyin.com/', 'User-Agent': UA },
-    });
-    if (!res.ok) return null;
-    const j = await res.json();
-    const u = (j && j.user) || j || {};
-    const nick = u.nickname || u.nick_name || u.screen_name || '';
-    const uid = u.uid != null ? String(u.uid) : '';
-    if (!nick && !uid) return null;
-    return { uid, nickname: typeof nick === 'string' ? nick : '' };
-  } catch {
-    return null;
-  }
+  const result = await probeWebUserInfo(ses);
+  return result.state === 'verified' ? {uid:result.uid, nickname:result.nickname} : null;
 }
 
 // 把旧版单文件配置搬到 accounts/<uid>/（首次拿到 uid 时迁移一次）
@@ -467,6 +469,7 @@ async function switchAccount(uid) {
       });
     } catch {}
     webAcct = { loggedIn: false, nickname: '', uid: '' };
+    webAuthState = 'guest';
     webAcctReady = true;
   }
   const existed = fs.existsSync(cfgPath);
@@ -724,9 +727,7 @@ function migrateAllSessions() {
         recordSessionIssue(uid, mig.reason);
       }
     }
-    if (st.hasEncrypted(dir) || st.hasLegacy(dir)) {
-      loadSessionInfo(uid); // 记录解密失败等问题（原文件保持不动）
-    }
+    // 加密凭据按需读取：打开/切换账号时仍由 loadSessionInfo 检查，避免每次启动挨个解密。
   }
 }
 
@@ -796,14 +797,15 @@ async function switchToAccount(rawUid) {
   const verifySes = session.fromPartition('douyin-verify-' + Date.now());
   try {
     await applyCookies(verifySes, saved.cookies);
-    const logged = await hasLogin(verifySes);
-    const info = logged ? await fetchWebUserInfo(verifySes) : null;
-    if (!info || sanitizeUid(info.uid) !== uid) {
-      // 这份登录态已失效：清掉，让它从列表里消失，下次要重新扫码
-      removeSessionFiles(uid);
-      logApp(`switch account uid=${uid} session invalid → removed`);
-      return { ok: false, needScan: true, expired: true };
+    const presence = await cookiePresence(verifySes);
+    const result = presence === 'present' ? await probeWebUserInfo(verifySes, uid)
+      : { state: presence === 'absent' ? 'required' : 'unknown' };
+    if (result.state !== 'verified') {
+      // 网络或平台异常不等于凭据失效；保留原账号和历史，不替换主分区。
+      logApp(`switch account verification=${result.state}`);
+      return { ok: false, needScan: result.state === 'required', error: result.state === 'required' ? 'need_login' : 'verification_unknown' };
     }
+    const info = {uid:result.uid, nickname:result.nickname};
     if (activeUid) await saveSession(activeUid, mainSes);
     try {
       await mainSes.clearStorageData({
@@ -884,8 +886,11 @@ function startLoginPoll() {
     try {
       const loginSes = session.fromPartition(LOGIN_PARTITION);
       if (await hasLogin(loginSes)) {
-        stopLoginPoll();
-        await duringAccountChange(() => finishTempLogin(loginSes));
+        const info = await fetchWebUserInfo(loginSes);
+        if (info && info.uid && loginWin && !loginWin.isDestroyed()) {
+          stopLoginPoll();
+          await duringAccountChange(() => finishTempLogin(loginSes, info));
+        }
       }
     } catch (e) {
       logApp(`login poll error ${String((e && e.message) || e)}`);
@@ -896,12 +901,9 @@ function startLoginPoll() {
 }
 
 // 临时分区扫码成功：取账号信息 → 把 cookie 搬到主分区 → 切换账号目录 → 刷新
-async function finishTempLogin(loginSes) {
-  let info = null;
-  for (let i = 0; i < 6 && !info; i++) {
-    info = await fetchWebUserInfo(loginSes);
-    if (!info) await sleep(700);
-  }
+async function finishTempLogin(loginSes, info) {
+  // 不以 Cookie 存在推断扫码已完成；必须确认身份后才替换主分区。
+  if (!info || !info.uid) return;
   let copied = 0;
   try {
     const mainSes = session.fromPartition(PARTITION);
@@ -918,6 +920,11 @@ async function finishTempLogin(loginSes) {
     }
   } catch (e) {
     logApp(`cookie copy error ${String((e && e.message) || e)}`);
+  }
+  if (!copied) {
+    logApp('login copy not completed');
+    if (loginWin && !loginWin.isDestroyed()) startLoginPoll();
+    return;
   }
   const winRef = loginWin;
   if (winRef && !winRef.isDestroyed()) winRef.close();
@@ -943,6 +950,7 @@ async function onLoggedInAccount(info) {
   const nick = (info && info.nickname) || '';
   if (!uid) {
     webAcct = { loggedIn: true, nickname: nick || webAcct.nickname, uid: webAcct.uid || '' };
+    webAuthState = 'unknown';
     webAcctReady = true;
     pushState();
     return;
@@ -954,6 +962,7 @@ async function onLoggedInAccount(info) {
     await switchAccount(uid);
   }
   webAcct = { loggedIn: true, nickname: nick, uid };
+  webAuthState = 'verified';
   webAcctReady = true;
   if (nick && cfg.nickname !== nick) {
     cfg.nickname = nick;
@@ -962,30 +971,57 @@ async function onLoggedInAccount(info) {
   pushState();
 }
 
-async function refreshWebAccount(opts = {}) {
-  const force = !!opts.force;
-  const ses = session.fromPartition(PARTITION);
-  let logged = false;
-  try {
-    logged = await hasLogin(ses);
-  } catch {}
-  if (!logged) {
-    webAcct = { loggedIn: false, nickname: '', uid: '' };
-    webAcctReady = true;
-    pushState();
-    return webAcct;
-  }
-  if (force || !webAcct.loggedIn || !webAcct.uid || !webAcct.nickname) {
-    const info = await fetchWebUserInfo(ses);
-    if (info && info.uid) {
-      await onLoggedInAccount(info);
-      return webAcct;
-    }
-  }
-  webAcct = { loggedIn: true, nickname: webAcct.nickname || '', uid: webAcct.uid || '' };
+function setCreatorAuthState(value, cookiePresent) {
+  const named = activeUid && !isGuestUid(activeUid);
+  const nickname = named ? (webAcct.nickname || cfg.nickname || '') : '';
+  webAuthState = value;
+  webAcct = {
+    loggedIn: value === 'verified' || (value === 'unknown' && !!cookiePresent),
+    uid: named ? activeUid : '',
+    nickname,
+  };
   webAcctReady = true;
   pushState();
+}
+
+async function refreshWebAccount(opts = {}) {
+  const revision = worksAccountRevision;
+  const uid = activeUid;
+  const named = uid && !isGuestUid(uid);
+  const ses = session.fromPartition(PARTITION);
+  const present = await cookiePresence(ses);
+  if (revision !== worksAccountRevision || uid !== activeUid || worksAccountBusy) return webAcct;
+  if (present === 'absent') {
+    setCreatorAuthState(named ? 'required' : 'guest', false);
+    return webAcct;
+  }
+  if (present === 'unknown') {
+    setCreatorAuthState('unknown', webAcct.loggedIn);
+    return webAcct;
+  }
+  if (!opts.force && webAuthState === 'verified' && named && webAcct.uid === uid) return webAcct;
+  const result = await probeWebUserInfo(ses, named ? uid : undefined);
+  if (revision !== worksAccountRevision || uid !== activeUid || worksAccountBusy) return webAcct;
+  logApp('creator login verification: ' + result.state + ' reason=' + result.reason);
+  if (result.state === 'verified') {
+    await onLoggedInAccount({uid:result.uid,nickname:result.nickname});
+  } else {
+    // 本地有 Cookie 只代表可能可以抓取，不代表服务端确认已登录。
+    // 身份不匹配时绝不借用另一账号的会话来抓当前作品。
+    setCreatorAuthState(result.state, result.state === 'unknown' && result.reason !== 'identity_mismatch');
+  }
   return webAcct;
+}
+
+async function noteCreatorFailure(kind, stillCurrent = () => true) {
+  if (!stillCurrent() || worksAccountBusy) return;
+  if (kind === 'required') setCreatorAuthState('required', false);
+  else if (kind === 'access_denied' || kind === 'platform_error') await refreshWebAccount({force:true});
+}
+
+// 隐藏抓取窗口只为取数据，不应唤起外部应用或产生额外网页窗口。
+function guardScrapeWindow(w) {
+  protectScrapeWindow(w, logApp);
 }
 
 // 在创作者中心页面上下文里执行：直接调「内容管理 → 作品」列表接口，拿到自己作品（含目标视频）的播放量
@@ -1008,10 +1044,12 @@ const pageWorkListScript = `async function (videoId) {
         signal: AbortSignal.timeout(Math.max(1, Math.min(10000, deadline - Date.now()))),
         headers: { accept: 'application/json, text/plain, */*' },
       });
-      if (r.status === 401 || r.status === 403) {
+      if (r.status === 401) {
         out.needLogin = true;
+        out.error = 'need_login';
         break;
       }
+      if (r.status === 403) { out.error = 'access_denied'; break; }
       if (!r.ok) {
         out.error = 'http ' + r.status;
         break;
@@ -1021,11 +1059,11 @@ const pageWorkListScript = `async function (videoId) {
       try {
         j = JSON.parse(text);
       } catch (e) {
-        out.error = 'not json: ' + text.slice(0, 80);
+        out.error = 'invalid_response';
         break;
       }
       if (j.status_code && j.status_code !== 0) {
-        out.error = 'status_code ' + j.status_code;
+        out.error = 'platform_error';
         break;
       }
       if (!Array.isArray(j.aweme_list)) { out.error = 'invalid response'; break; }
@@ -1081,7 +1119,8 @@ async function fetchCreatorWork(videoId) {
       sandbox: false,
     },
   });
-  w.webContents.setAudioMuted(true);
+  guardScrapeWindow(w);
+    w.webContents.setAudioMuted(true);
   w.webContents.setUserAgent(UA);
   const started = Date.now();
   try {
@@ -1098,10 +1137,11 @@ async function fetchCreatorWork(videoId) {
     try {
       writeLog(lastLog);
     } catch {}
-    if (/login|passport|sso/i.test(finalUrl)) {
-      return { play: null, createTime: null, title: null, source: '', needLogin: true };
+    if (isExplicitCreatorLoginUrl(finalUrl)) {
+      return { play: null, createTime: null, title: null, source: '', needLogin: true, error: 'need_login' };
     }
 
+    if (!finalUrl.startsWith('https://creator.douyin.com/')) return {play:null,createTime:null,title:null,source:'',error:'page_unavailable'};
     let out = null;
     for (let i = 0; i < 2; i++) {
       try {
@@ -1112,7 +1152,7 @@ async function fetchCreatorWork(videoId) {
       } catch (e) {
         out = { error: String((e && e.message) || e) };
       }
-      if (out && (out.found || out.needLogin || out.pages > 0 || out.error === 'timeout')) break;
+      if (out && (out.found || out.needLogin || out.pages > 0 || ['timeout','access_denied','platform_error'].includes(out.error))) break;
       lastLog.push('   work_list retry ' + i + ': ' + JSON.stringify(out));
       await sleep(1200);
     }
@@ -1139,11 +1179,12 @@ async function fetchCreatorWork(videoId) {
       title: null,
       source: '',
       needLogin: !!(out && out.needLogin),
+      error: out && out.error,
       exhausted: !!(out && out.exhausted),
     };
   } catch (e) {
     lastLog.push('== work_list error: ' + String((e && e.stack) || e));
-    return { play: null, createTime: null, title: null, source: '', needLogin: false };
+    return { play: null, createTime: null, title: null, source: '', needLogin: false, error:'request_failed' };
   } finally {
     try {
       w.destroy();
@@ -1155,15 +1196,18 @@ async function fetchCreatorWork(videoId) {
 async function fetchOwnWorks() {
   let w = null, stage = 'login_check';
   try {
-    if (!(await hasLogin())) {
-      logApp('own_works stage=login_check result=need_login');
-      return failOwnWorks('need_login');
+    const presence = await cookiePresence();
+    if (presence !== 'present') {
+      const error = presence === 'absent' ? 'need_login' : 'request_failed';
+      logApp('own_works stage=login_check result=' + error);
+      return failOwnWorks(error);
     }
     stage = 'window_create';
     w = new BrowserWindow({
       show: false, width: 1360, height: 900,
       webPreferences: { partition: PARTITION, backgroundThrottling: false, contextIsolation: true, sandbox: false },
     });
+    guardScrapeWindow(w);
     w.webContents.setAudioMuted(true);
     w.webContents.setUserAgent(UA);
     stage = 'navigation';
@@ -1171,7 +1215,7 @@ async function fetchOwnWorks() {
     w.loadURL('https://creator.douyin.com/creator-micro/content/manage').catch(() => {});
     await Promise.race([ready, sleep(10000)]);
     const finalUrl = w.webContents.getURL();
-    if (/login|passport|sso/i.test(finalUrl)) {
+    if (isExplicitCreatorLoginUrl(finalUrl)) {
       logApp('own_works stage=navigation result=need_login');
       return failOwnWorks('need_login');
     }
@@ -1189,12 +1233,28 @@ async function fetchOwnWorks() {
   } finally { if (w) try { w.destroy(); } catch {} }
 }
 
-const listOwnWorks = createOwnWorksService(() => ({
+const listOwnWorksCore = createOwnWorksService(() => ({
   key: worksAccountRevision + ':' + activeUid,
   busy: worksAccountBusy > 0,
   ready: webAcctReady,
   loggedIn: !!(webAcct.loggedIn && activeUid && !isGuestUid(activeUid) && webAcct.uid === activeUid),
-}), fetchOwnWorks);
+}), async () => {
+  const revision=worksAccountRevision, uid=activeUid;
+  const result=await fetchOwnWorks();
+  const current=()=>revision===worksAccountRevision && uid===activeUid;
+  if (!current()) return failOwnWorks('account_changed');
+  if (result.complete) setCreatorAuthState('verified', true);
+  else if (result.error) await noteCreatorFailure(classifyCreatorError({error:result.error}), current);
+  if (current() && webAuthState === 'required') return failOwnWorks('need_login');
+  return result;
+});
+
+async function listOwnWorks() {
+  if (!webAcctReady || (webAuthState === 'unknown' && !webAcct.loggedIn)) {
+    await refreshWebAccount({force:true});
+  }
+  return listOwnWorksCore();
+}
 
 // 公开视频详情：打开公开视频页，从 aweme/detail 响应里读作者 uid、发布时间、点赞/评论/收藏/分享
 // 用 CDP 的 Fetch 域在响应阶段直接取 body（Network.getResponseBody 对详情接口会偶发拿不到）
@@ -1211,7 +1271,8 @@ async function fetchPublicDetail(videoId, waitMs) {
       sandbox: false,
     },
   });
-  w.webContents.setAudioMuted(true);
+  guardScrapeWindow(w);
+    w.webContents.setAudioMuted(true);
   w.webContents.setUserAgent(UA);
   const dbg = w.webContents.debugger;
   let found = null;
@@ -1316,7 +1377,8 @@ async function attemptFetch(url, videoId, waitMs, opts = {}) {
       sandbox: false,
     },
   });
-  w.webContents.setAudioMuted(true);
+  guardScrapeWindow(w);
+    w.webContents.setAudioMuted(true);
   w.webContents.setUserAgent(UA);
   const dbg = w.webContents.debugger;
   const entries = []; // {url, parsed, scanned}
@@ -2079,12 +2141,13 @@ async function refreshScrape() {
   await refreshWebAccount();
   if (!isWriteCtxCurrent(ctx)) return abortStaleRefresh(ctx);
 
-  // 登录态失效但当前还在某个账号目录：切回未登录模式（guest），改用公开数据继续
-  if (!webAcct.loggedIn && activeUid && !isGuestUid(activeUid)) {
-    logApp(`session expired → switch to guest (was ${activeUid})`);
+  // 不自动切 Guest、不清凭据、不把本人作品误判为他人。确认是他人作品仍可抓公开数据。
+  if (!webAcct.loggedIn && activeUid && !isGuestUid(activeUid) && cfg.ownerType !== 'other') {
     fetching = false;
-    await switchAccount(GUEST_UID);
-    return refreshNow();
+    setStatus(webAuthState === 'required' ? 'need_login' : 'error',
+      webAuthState === 'required' ? '创作者中心需登录' : '登录状态暂无法确认');
+    scheduleRefresh();
+    return {ok:false};
   }
 
   let play = null;
@@ -2097,9 +2160,6 @@ async function refreshScrape() {
   let externalDetailFailed = false;
   try {
     // 已登录时用账号 uid 判断作品归属；未登录时只能走公开数据
-    if (!webAcct.loggedIn) {
-      webAcct = { loggedIn: false, nickname: '', uid: '' };
-    }
     const myUid = webAcct.loggedIn ? sanitizeUid(webAcct.uid) : '';
 
     // 1) 公开视频详情：所有视频都能读到作者 uid、发布时间、公开互动数据
@@ -2163,6 +2223,23 @@ async function refreshScrape() {
       }
       const r0 = await fetchCreatorWork(vid);
       if (!isWriteCtxCurrent(ctx)) return abortStaleRefresh(ctx);
+      if (!r0 || r0.needLogin || r0.error) {
+        const kind = classifyCreatorError({error:r0?.needLogin ? 'need_login' : r0?.error || 'request_failed'});
+        await noteCreatorFailure(kind, () => isWriteCtxCurrent(ctx));
+        if (!isWriteCtxCurrent(ctx)) return abortStaleRefresh(ctx);
+        fetching = false;
+        try { writeLog(lastLog); } catch {}
+        const required = kind === 'required' || webAuthState === 'required';
+        const message = required ? '创作者中心需登录'
+          : webAuthState === 'unknown' ? '登录状态暂无法确认'
+          : kind === 'access_denied' || kind === 'platform_error' ? '创作者中心暂不可访问'
+          : kind === 'timeout' ? '抓取超时，稍后重试' : '抓取失败，稍后重试';
+        logHistory(`scrape fail ${Date.now()-t0}ms creator=${kind}`);
+        setStatus(required ? 'need_login' : 'error', message);
+        scheduleRefresh();
+        return {ok:false};
+      }
+      if (r0.play != null || r0.createTime != null || r0.exhausted) setCreatorAuthState('verified',true);
       let otherCandidate = false;
       if (r0) {
         if (r0.play != null || r0.createTime != null) {
@@ -2252,8 +2329,8 @@ async function refreshScrape() {
           extra || {}
         );
         extra.ownerType = 'self';
-      } else if (detail) {
-        // 两个来源都拿不到播放量，但公开详情有数据：按他人作品展示公开指标
+      } else if (detail && otherCandidate) {
+        // 只有完整作品列表证明不属于当前账号时，才降为公开数据
         ownerType = 'other';
         extra = {
           ownerType: 'other',
@@ -2276,7 +2353,7 @@ async function refreshScrape() {
   if (!isWriteCtxCurrent(ctx)) return abortStaleRefresh(ctx);
 
   const ok = ownerType === 'other' ? !!(extra && (extra.digg != null || extra.collect != null)) : play != null;
-  if (ownerType) {
+  if (ownerType && ok) {
     applyPlayResult(
       ownerType === 'other' ? null : play,
       createTime,
@@ -2310,7 +2387,7 @@ async function refreshScrape() {
     logHistory(`scrape fail ${cost}ms owner=${ownerType || '?'} needLogin=${needLoginHits >= 1}${errMsg ? ' error=' + errMsg.slice(0, 160) : ''}`);
   }
 
-  if (ok && activeUid && !isGuestUid(activeUid) && webAcct.loggedIn) await saveSession(activeUid);
+  if (ok && activeUid && !isGuestUid(activeUid) && webAuthState === 'verified') await saveSession(activeUid);
   if (ok) {
     setStatus('ok', '');
   } else if (needLoginHits >= 1) {
@@ -2318,7 +2395,7 @@ async function refreshScrape() {
   } else if (externalDetailFailed) {
     setStatus('error', '没抓到该视频的公开数据，稍后重试');
   } else {
-    setStatus('error', '没抓到数据（视频可能已删除或仅自己可见）');
+    setStatus('error', '未抓到数据，稍后重试');
   }
   scheduleRefresh();
   return { ok };
@@ -2355,13 +2432,15 @@ function scheduleRefresh() {
 
 // ---------------------------------------------------------------- window
 
+let expandedPosition = null;
 function createWindow() {
-  const area = screen.getPrimaryDisplay().workArea;
-  let bounds = { width: CARD_W, height: CARD_H, x: area.x + area.width - CARD_W - 24, y: area.y + 56 };
-  if (cfg.bounds && Number.isFinite(cfg.bounds.x) && Number.isFinite(cfg.bounds.y)) {
-    bounds.x = Math.min(Math.max(cfg.bounds.x, area.x), area.x + area.width - CARD_W);
-    bounds.y = Math.min(Math.max(cfg.bounds.y, area.y), area.y + area.height - CARD_H);
-  }
+  const primaryArea = screen.getPrimaryDisplay().workArea;
+  const saved = cfg.bounds && Number.isFinite(cfg.bounds.x) && Number.isFinite(cfg.bounds.y);
+  const requested = saved
+    ? { x: cfg.bounds.x, y: cfg.bounds.y, width: CARD_W, height: CARD_H }
+    : { width: CARD_W, height: CARD_H, x: primaryArea.x + primaryArea.width - CARD_W - 24, y: primaryArea.y + 56 };
+  const area = saved ? screen.getDisplayMatching(requested).workArea : primaryArea;
+  const bounds = fitWindowBounds(requested, area);
 
   win = new BrowserWindow({
     ...bounds,
@@ -2397,7 +2476,8 @@ function createWindow() {
   win.on('moved', () => {
     if (!win || win.isDestroyed()) return;
     const [x, y] = win.getPosition();
-    cfg.bounds = { x, y };
+    cfg.bounds = expandedPosition && x === expandedPosition.placed.x && y === expandedPosition.placed.y
+      ? expandedPosition.original : { x, y };
     saveCfg();
   });
 
@@ -2409,10 +2489,38 @@ function createWindow() {
 function expandWindow(expanded) {
   if (!win || win.isDestroyed()) return;
   const b = win.getBounds();
-  win.setBounds({ x: b.x, y: b.y, width: CARD_W, height: expanded ? CARD_H_EXPANDED : CARD_H }, false);
+  if (expanded && expandedPosition) return;
+  const anchor = !expanded && expandedPosition && b.x === expandedPosition.placed.x && b.y === expandedPosition.placed.y
+    ? expandedPosition.original : { x: b.x, y: b.y };
+  const requested = { ...anchor, width: CARD_W, height: expanded ? CARD_H_EXPANDED : CARD_H };
+  const area = screen.getDisplayMatching({ ...anchor, width: CARD_W, height: CARD_H }).workArea;
+  const fitted = fitWindowBounds(requested, area);
+  expandedPosition = expanded ? { original: anchor, placed: { x: fitted.x, y: fitted.y } } : null;
+  win.setBounds(fitted, false);
 }
 
 // ---------------------------------------------------------------- ipc
+
+// 直接交给 macOS 默认浏览器；浏览器使用自己的登录态，小窗不复制 Cookie。
+ipcMain.handle('open-creator-analysis', async (event) => {
+  if (!win || win.isDestroyed() || event.sender !== win.webContents) return { ok: false, error: 'invalid_sender' };
+  if (worksAccountBusy) return { ok: false, error: 'account_changed' };
+  return openCreatorAnalysis(cfg, url => shell.openExternal(url), {
+    browserId: appState.analysisBrowser || 'default',
+    openApp: (appPath, url) => new Promise((resolve,reject) => {
+      execFile('/usr/bin/open', ['-a', appPath, url], {timeout:8000}, err=>err ? reject(err) : resolve());
+    }),
+  });
+});
+
+ipcMain.handle('set-analysis-browser', (event, browserId) => {
+  if (!win || win.isDestroyed() || event.sender !== win.webContents) return publicState();
+  if (!installedBrowsers().some(b => b.id === browserId)) return publicState();
+  appState.analysisBrowser = browserId;
+  persistGlobalPrefs();
+  pushState();
+  return publicState();
+});
 
 ipcMain.handle('get-state', () => publicState());
 ipcMain.handle('list-videos', () => listOwnWorks());
@@ -2602,8 +2710,12 @@ ipcMain.handle('login', async () => {
 
 ipcMain.handle('list-accounts', () => listKnownAccounts());
 
+async function switchAccountForControl(uid) {
+  if (worksAccountBusy > 0) return {ok:false,error:'account_changing'};
+  return duringAccountChange(() => switchToAccount(uid));
+}
 ipcMain.handle('switch-account', async (_e, uid) => {
-  const r = await duringAccountChange(() => switchToAccount(uid));
+  const r = await switchAccountForControl(uid);
   return { ...r, state: publicState(), accounts: listKnownAccounts() };
 });
 
@@ -2634,6 +2746,7 @@ async function logoutAccount() {
     } catch {}
   }
   webAcct = { loggedIn: false, nickname: '', uid: '' };
+  webAuthState = 'guest';
   webAcctReady = true;
   logApp(`logout current uid=${exiting ? cur : 'guest'} removedSession=${removedSession}`);
   // 退出后进入未登录模式（guest 目录），继续用公开数据刷新
@@ -2743,13 +2856,11 @@ ipcMain.handle('open-external', (_e, url) => {
 app.whenReady().then(async () => {
   logApp(`start v${app.getVersion()} packaged=${app.isPackaged} argv=${process.argv.slice(1).join(' ')}`);
   const shotPath = process.env.WIDGET_SHOT;
+  protectScrapeSession(session.fromPartition(PARTITION), logApp);
+  protectScrapeSession(session.fromPartition(LOGIN_PARTITION), logApp);
   // 先把旧的明文 session.json 原子迁移成 safeStorage 加密的 session.enc，并检查能否解密
   migrateAllSessions();
-  // 启动时若当前停在某个账号目录但其实没登录：切回未登录模式（guest），让未登录也能看公开数据
-  if (!shotPath && activeUid && !isGuestUid(activeUid) && !(await hasLogin())) {
-    logApp(`startup not logged in → switch to guest (was ${activeUid})`);
-    await switchAccount(GUEST_UID);
-  }
+  // 启动不自动退回 Guest；验证失败只显示状态，保留原账号配置。
   createWindow();
   win.webContents.once('did-finish-load', () => {
     const warning = currentSecurityWarning();
@@ -2769,12 +2880,12 @@ app.whenReady().then(async () => {
   scheduleRefresh();
   startFocusTimer();
   refreshWebAccount();
-  if (!shotPath && activeUid && !isGuestUid(activeUid)) saveSession(activeUid);
 
   if (!shotPath) {
     try {
       cliServer = await startCliServer(DATA_DIR, createCliDispatcher({
         getState: publicState, saveVideo, refresh: refreshNow, listVideos: listOwnWorks,
+        listAccounts: listKnownAccounts, switchAccount: switchAccountForControl,
         getTrend: metric => ({ videoId: cfg.videoId, metric, points: seriesForMetric(cfg.history, cfg.videoId, metric), limit: HISTORY_LIMIT }),
       }));
     } catch (e) { logApp('CLI server unavailable: ' + (e.code || 'setup failed')); }

@@ -11,16 +11,16 @@ function finish(result) {
   process.exitCode = result.ok ? 0 : 1;
 }
 
-const usage = 'node scripts/cli.js status | list-videos | select-video <序号> | set-video <抖音作品URL或ID> | refresh | trend <play|digg|comment|follower|collect|share>';
+const usage = 'node scripts/cli.js status | list-accounts | switch-account <序号或账号UID> | list-videos | select-video <序号> | set-video <抖音作品URL或ID> | refresh | trend <play|digg|comment|follower|collect|share>';
 const args = process.argv.slice(2).filter(a => a !== '--json');
 const [command, value] = args;
 if (command === '--help' || command === '-h') {
   console.log(usage);
-} else if (!(['status', 'refresh', 'list-videos'].includes(command) && args.length === 1)
-  && !(['set-video', 'select-video', 'trend'].includes(command) && args.length === 2)) {
+} else if (!(['status', 'refresh', 'list-videos', 'list-accounts'].includes(command) && args.length === 1)
+  && !(['set-video', 'select-video', 'switch-account', 'trend'].includes(command) && args.length === 2)) {
   finish({ ok: false, error: 'invalid_arguments', usage });
 } else {
-  const request = { command, ...(command === 'set-video' ? { url: value } : command === 'select-video' ? { index: value } : command === 'trend' ? { metric: value } : {}) };
+  const request = { command, ...(command === 'set-video' ? { url: value } : command === 'select-video' ? { index: value } : command === 'switch-account' ? { account: value } : command === 'trend' ? { metric: value } : {}) };
   let completed = false, data = '';
   const client = net.createConnection(socketPath(path.join(os.homedir(), '.douyin-widget')));
   function complete(result) {

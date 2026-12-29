@@ -1,0 +1,23 @@
+'use strict';
+const assert = require('node:assert/strict');
+const { creatorAnalysisUrl, isCreatorUrl, openCreatorAnalysis, installedBrowsers, DATA_CENTER } = require('../lib/creator-analysis');
+const id = '1234567890123456789';
+assert.equal(creatorAnalysisUrl({ videoId: id, ownerType: 'self' }), 'https://creator.douyin.com/creator-micro/work-management/work-detail/' + id + '?enter_from=item_data');
+for (const source of [{}, { videoId: id, ownerType:'other' }, { videoId:'../evil', ownerType:'self' }, { videoId:'123', ownerType:'self' }]) assert.equal(creatorAnalysisUrl(source), DATA_CENTER);
+assert.equal(isCreatorUrl(DATA_CENTER), true);
+for (const url of ['http://creator.douyin.com','https://creator.douyin.com.evil.test/','https://evil.test/?x=creator.douyin.com','javascript:alert(1)','file:///tmp/a']) assert.equal(isCreatorUrl(url), false);
+(async()=>{
+  const seen = [];
+  assert.deepEqual(await openCreatorAnalysis({videoId:id,ownerType:'self'}, async url=>seen.push(url)),{ok:true});
+  assert.equal(seen[0],creatorAnalysisUrl({videoId:id,ownerType:'self'}));
+  assert.deepEqual(await openCreatorAnalysis({ownerType:'other'}, async url=>seen.push(url)),{ok:true});
+  assert.equal(seen[1],DATA_CENTER);
+  assert.deepEqual(await openCreatorAnalysis({}, async()=>{throw Error('no browser')}),{ok:false,error:'open_failed'});
+  const browsers=installedBrowsers(p=>p==='/Applications/Google Chrome.app'||p==='/Applications/ego lite.app',['/Applications']);
+  assert.deepEqual(browsers.map(x=>x.id),['default','chrome','ego']);
+  const apps=[];
+  assert.deepEqual(await openCreatorAnalysis({videoId:id,ownerType:'self'},async()=>{throw Error('wrong handler')},{browserId:'ego',browsers,openApp:async(...a)=>apps.push(a)}),{ok:true});
+  assert.deepEqual(apps[0],['/Applications/ego lite.app',creatorAnalysisUrl({videoId:id,ownerType:'self'})]);
+  assert.deepEqual(await openCreatorAnalysis({}, async url=>seen.push(url),{browserId:'missing',browsers}),{ok:true,fallback:true});
+  console.log('PASS: verified work URL, fallback, official origin, system-browser handoff and installed browser choice');
+})().catch(e=>{console.error(e);process.exitCode=1});

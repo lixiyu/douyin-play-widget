@@ -29,6 +29,7 @@
 - **专注模式**：按累计增长或每小时汇报播放变化。
 - **多账号切换**：登录状态有效时可以切换已保存的账号。
 - **历史作品选择**：搜索或选择自己的历史作品，自动切换和抓取，无须重复粘贴链接。
+- **官方数据分析**：从小窗直接打开系统默认或设置中选定的已安装浏览器中的当前本人作品分析页，其他情况进入创作者中心数据列表。
 - **CLI 控制**：从终端查询作品数据、列出历史作品、按序号切换、触发刷新。
 
 ## 安装与隐私
@@ -87,6 +88,8 @@ npm run build      # 生成 dist/DouyinWidget.app
 ```bash
 node scripts/cli.js status
 node scripts/cli.js list-videos
+node scripts/cli.js list-accounts      # 已保存的账号，返回序号、UID、昵称和当前账号
+node scripts/cli.js switch-account 1 # 按最近一次账号列表序号切换，也可直接传UID；失效要重新扫码
 node scripts/cli.js select-video 1   # 选择刚才列表中的第 1 条（最新作品）
 node scripts/cli.js set-video 'https://www.douyin.com/video/1234567890123456789'
 node scripts/cli.js refresh
@@ -99,7 +102,7 @@ node scripts/cli.js trend play
 
 已登录时，在设置页的「我的作品」可查看本人已发布作品（发布时间倒序），按标题搜索，选择作品即切换并抓取，设置页仍保持打开，可继续调整。手填其他作品链接仍需点击「手动链接：保存并抓取」。同账号重新打开设置先显示缓存再后台刷新，刷新失败保留旧列表；切换账号清空缓存。若分页未读完会明确提示列表不完整。CLI 的 `list-videos` 使用相同的读取逻辑，按发布时间倒序返回 `works`（从 1 开始的序号 `index`、作品 ID、标题、发布时间、链接）和 `complete`，只返回当前登录账号的作品；`complete: false` 表示列表不完整或读取失败。只有最近一次完整列表才允许 `select-video <序号>`。同账号刷新失败会返回原完整编号清单（`cached: true`、`refreshComplete: false`、`asOf`）；没有完整缓存、换号/退出或序号越界则拒绝选择。
 
-CLI 只通过当前系统用户私有的 Unix socket 与正在运行的小窗通信，不启动第二份小窗、不直接读写作品配置或登录凭据，也不提供退出/切换账号/修改数据等权限。小窗未打开或无法连接时会提示打开支持 CLI 的小窗；先打开小窗即可。
+CLI 只通过当前系统用户私有的 Unix socket 与正在运行的小窗通信，不启动第二份小窗、不直接读写作品配置或登录凭据，仅可切换已经保存的账号，不提供退出、输入验证码、读取登录凭据或直接修改历史数据等权限。换账号后需重新 list-accounts 与 list-videos 才可按序号选择，旧编号失效但原账号历史保留。小窗未打开或无法连接时会提示打开支持 CLI 的小窗；先打开小窗即可。
 
 ## 数据与日志
 

@@ -11,9 +11,11 @@ const idA='1234567890123456789', idB='1234567890123456790', idC='123456789012345
 const work=(id,title)=>({videoId:id,videoUrl:'https://www.douyin.com/video/'+id,title,publishedAt:'2026-12-29T00:00:00.000Z'});
 const initial = {accountUid:'A', worksAccountRevision:1, worksAccountBusy:false, videoId:idA,videoUrl:work(idA,'A').videoUrl,
   title:'A newest',publishedAt:'2026-12-29T00:00:00.000Z',playCount:4009, history:[],historyCount:0,auto:true,refreshMinutes:10,
-  webAcctReady:true,webLoggedIn:true,status:{kind:'ok'},ownerType:'self'};
-let current={...initial}, calls=0, saveCalls=0, submitted=null, deferred=null, delayNext=false, holdSave=false, releaseSave=null, metricsCalls=0;
+  webAcctReady:true,webLoggedIn:true,status:{kind:'ok'},ownerType:'self',analysisBrowser:'default',analysisBrowsers:[{id:'default',label:'系统默认浏览器'},{id:'chrome',label:'Google Chrome'}]};
+let current={...initial}, calls=0, saveCalls=0, submitted=null, deferred=null, delayNext=false, holdSave=false, releaseSave=null, metricsCalls=0, analysisCalls=0;
 ipcMain.handle('get-state',()=>current);
+ipcMain.handle('open-creator-analysis',()=>{analysisCalls++;return {ok:true}});
+ipcMain.handle('set-analysis-browser',(_e,id)=>{current={...current,analysisBrowser:id};return current});
 ipcMain.handle('resize',()=>true);
 ipcMain.handle('list-videos',()=> {
   calls++;
@@ -36,9 +38,17 @@ app.whenReady().then(async()=>{
   try{
     await w.loadFile(path.join(__dirname,'../renderer/index.html'));
     await until(()=>js("document.getElementById('play').textContent.includes('4,009')"));
+    await js("document.getElementById('btn-analysis').click()");
+    await until(()=>analysisCalls===1);
+    await until(()=>js("!document.getElementById('btn-analysis').disabled"));
+    assert.equal(await js("document.getElementById('current-title').textContent"),'A newest');
+    assert.ok(await js("document.getElementById('btn-analysis').title.includes('默认浏览器')"));
     await js("document.getElementById('btn-settings').click()");
     await until(()=>js("document.getElementById('my-work-select').options.length===3"));
     assert.equal(calls,1);
+    await js("{const sel=document.getElementById('f-analysis-browser');sel.value='chrome';sel.dispatchEvent(new Event('change'))}");
+    await until(()=>current.analysisBrowser==='chrome');
+    assert.ok(await js("document.getElementById('btn-analysis').title.includes('Google Chrome')"));
     assert.ok(await js("document.getElementById('my-work-status').textContent.includes('共 2 条')"));
     // Refresh keeps the current account list and selection during network wait or failure.
     delayNext=true;
@@ -127,6 +137,16 @@ app.whenReady().then(async()=>{
     await until(()=>saveCalls===2);
     assert.equal(submitted.videoUrl,'https://www.douyin.com/video/1234567890123456788');
     assert.equal(submitted.worksSelectionRevision,undefined);
+    // Auth uncertainty is not a falsely declared login, or a guest switch.
+    current={...current,accountUid:'A',webAuthState:'unknown',webLoggedIn:true,webNickname:'A'};
+    w.webContents.send('state',current);
+    await until(()=>js("document.getElementById('web-acct-text').textContent.includes('登录状态待确认')"));
+    assert.ok(await js("!document.getElementById('web-acct-text').textContent.includes('已登录')"));
+    current={...current,webAuthState:'required',webLoggedIn:false};
+    w.webContents.send('state',current);
+    await until(()=>js("document.getElementById('web-acct-text').textContent.includes('创作者中心需登录')"));
+    assert.ok(await js("!document.getElementById('btn-logout').disabled"));
+
     console.log('PASS: actual Electron renderer + preload, cache across settings reopen, refresh success/failure, one-click work selection, manual explicit save, account isolation');
   } finally {w.destroy()}
   app.exit(0);
