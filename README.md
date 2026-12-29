@@ -6,15 +6,15 @@
 
 ![小窗界面](docs/preview.png)
 
-**[⬇ 下载 Mac 安装包（Apple 芯片）](https://github.com/lixiyu/douyin-play-widget/releases/download/v1.8.0/DouyinWidget-v1.8.0-macOS-arm64.zip)**
+**[⬇ 下载 Mac 安装包（Apple 芯片）](https://github.com/lixiyu/douyin-play-widget/releases/download/v1.9.0/DouyinWidget-v1.9.0-macOS-arm64.zip)**
 
 免费开源 · MIT License · 数据保存在本机
 
 ## 快速开始
 
-1. 下载 Apple 芯片版安装包 `DouyinWidget-v1.8.0-macOS-arm64.zip`，解压后将 App 拖入「应用程序」。
+1. 下载 Apple 芯片版安装包 `DouyinWidget-v1.9.0-macOS-arm64.zip`，解压后将 App 拖入「应用程序」。
 2. 打开小窗，扫码登录自己的抖音账号。
-3. 粘贴作品链接，选择刷新间隔，把窗口拖到习惯的位置。
+3. 从「我的作品」选择视频，或粘贴作品链接；选择刷新间隔，把窗口拖到习惯的位置。
 
 登录后可查看自己作品的播放量；仅查看其他公开视频的公开互动数据时，也可以不登录。
 
@@ -28,6 +28,8 @@
 - **里程碑纪念卡**：播放量首次跨过指定关口时提醒，保存属于自己的纪念卡。
 - **专注模式**：按累计增长或每小时汇报播放变化。
 - **多账号切换**：登录状态有效时可以切换已保存的账号。
+- **历史作品选择**：搜索或选择自己的历史作品，自动切换和抓取，无须重复粘贴链接。
+- **CLI 控制**：从终端查询作品数据、列出历史作品、按序号切换、触发刷新。
 
 ## 安装与隐私
 
@@ -77,6 +79,27 @@ npm run build      # 生成 dist/DouyinWidget.app
 ```
 
 > 打包脚本直接复用 `node_modules/electron` 里已下载的 Electron，不联网。
+
+## CLI（命令行控制）
+
+先打开支持 CLI 的小窗（旧版已安装的 App 不支持这些命令），在项目根目录执行：
+
+```bash
+node scripts/cli.js status
+node scripts/cli.js list-videos
+node scripts/cli.js select-video 1   # 选择刚才列表中的第 1 条（最新作品）
+node scripts/cli.js set-video 'https://www.douyin.com/video/1234567890123456789'
+node scripts/cli.js refresh
+node scripts/cli.js trend play
+```
+
+打包后的 App 同样内含 CLI，例如 `node /Applications/DouyinWidget.app/Contents/Resources/app/scripts/cli.js status`（按实际安装路径替换 App 路径）。
+
+默认输出 JSON（也支持 `--json`）；命令失败返回非零退出码。status 只读当前作品和已读指标，未读指标为 null；set-video 沿用界面相同的保存、历史归档和刷新逻辑，成功切换但抓取尚未成功时 `ok: true, refreshed: false`，可用 status 查看状态。trend 可查询 play/digg/comment/follower/collect/share 的当前作品趋势（最多 1000 点）。refresh 会触发一次已有的刷新逻辑，若正在刷新则返回 busy。
+
+已登录时，在设置页的「我的作品」可查看本人已发布作品（发布时间倒序），按标题搜索，选择作品即切换并抓取，设置页仍保持打开，可继续调整。手填其他作品链接仍需点击「手动链接：保存并抓取」。同账号重新打开设置先显示缓存再后台刷新，刷新失败保留旧列表；切换账号清空缓存。若分页未读完会明确提示列表不完整。CLI 的 `list-videos` 使用相同的读取逻辑，按发布时间倒序返回 `works`（从 1 开始的序号 `index`、作品 ID、标题、发布时间、链接）和 `complete`，只返回当前登录账号的作品；`complete: false` 表示列表不完整或读取失败。只有最近一次完整列表才允许 `select-video <序号>`。同账号刷新失败会返回原完整编号清单（`cached: true`、`refreshComplete: false`、`asOf`）；没有完整缓存、换号/退出或序号越界则拒绝选择。
+
+CLI 只通过当前系统用户私有的 Unix socket 与正在运行的小窗通信，不启动第二份小窗、不直接读写作品配置或登录凭据，也不提供退出/切换账号/修改数据等权限。小窗未打开或无法连接时会提示打开支持 CLI 的小窗；先打开小窗即可。
 
 ## 数据与日志
 

@@ -14,6 +14,8 @@ rm -f Resources/default_app.asar
 mkdir -p Resources/app
 cp "$ROOT/package.json" "$ROOT/main.js" "$ROOT/preload.js" Resources/app/
 cp -R "$ROOT/lib" "$ROOT/renderer" Resources/app/
+mkdir -p Resources/app/scripts
+cp "$ROOT/scripts/cli.js" Resources/app/scripts/
 cp "$ROOT/assets/icon.icns" Resources/icon.icns
 
 node -e '

@@ -6,6 +6,7 @@ contextBridge.exposeInMainWorld('widget', {
   getState: () => ipcRenderer.invoke('get-state'),
   onState: (cb) => ipcRenderer.on('state', (_e, s) => cb(s)),
   onDemoExpanded: (cb) => ipcRenderer.on('demo-expanded', () => cb()),
+  listVideos: () => ipcRenderer.invoke('list-videos'),
   saveVideo: (payload) => ipcRenderer.invoke('save-video', payload),
   setManualPlay: (n) => ipcRenderer.invoke('manual-play', n),
   refresh: () => ipcRenderer.invoke('refresh'),

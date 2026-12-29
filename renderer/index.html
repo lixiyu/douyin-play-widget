@@ -62,7 +62,22 @@
       </div>
 
       <div class="field">
-        <label for="f-url">视频链接</label>
+        <label for="my-work-select">我的作品</label>
+        <search class="field">
+          <label for="my-work-search">搜索作品标题</label>
+          <input id="my-work-search" type="search" placeholder="输入标题关键词" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" disabled />
+        </search>
+        <select id="my-work-select" class="select" aria-describedby="my-work-status" disabled>
+          <option value="">请选择作品</option>
+        </select>
+        <div class="btn-row">
+          <button id="btn-reload-works" type="button" class="btn btn-ghost">刷新作品列表</button>
+        </div>
+        <div id="my-work-status" class="hint" role="status">先登录抖音查看本人作品</div>
+      </div>
+
+      <div class="field">
+        <label for="f-url">视频链接（也可手动填其他作品）</label>
         <textarea id="f-url" rows="2" placeholder="粘贴视频链接，或整段分享文案"></textarea>
         <div id="url-hint" class="hint">发布时间和播放量都会在抓取时自动读取</div>
       </div>
@@ -134,7 +149,7 @@
       <div id="interval-hint" class="hint" style="display: none">他人作品：最低 30 分钟刷新一次</div>
 
       <div class="btn-row">
-        <button id="btn-save" class="btn btn-primary">保存并抓取</button>
+        <button id="btn-save" class="btn btn-primary">手动链接：保存并抓取</button>
       </div>
 
       <div class="set-foot">

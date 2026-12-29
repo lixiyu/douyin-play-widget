@@ -358,6 +358,7 @@ body {
 .field input[type="datetime-local"],
 .field input[type="number"],
 .field input[type="text"],
+.field input[type="search"],
 .field input[type="password"],
 .select {
   width: 100%;
@@ -942,3 +943,7 @@ body {
 .toast[hidden] {
   display: none;
 }
+
+/* 保持原生下拉菜单的键盘、辅助功能与搜索行为。 */
+#my-work-select { color-scheme: dark; }
+#my-work-select:focus-visible, #my-work-search:focus-visible, #btn-reload-works:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 2px; }

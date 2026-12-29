@@ -38,6 +38,10 @@ const el = {
   trendChart: $('trend-chart'),
   trendStats: $('trend-stats'),
   fUrl: $('f-url'),
+  myWorkSearch: $('my-work-search'),
+  myWorkSelect: $('my-work-select'),
+  myWorkStatus: $('my-work-status'),
+  btnReloadWorks: $('btn-reload-works'),
   fAuto: $('f-auto'),
   fShowDigg: $('f-show-digg'),
   fShowComment: $('f-show-comment'),
@@ -475,6 +479,7 @@ function openTrend(metric) {
   trendReqSeq++;
   // 与设置面板互斥
   settingsOpen = false;
+  myWorksSeq++; // 取消面板中的过期请求，但保留同账号缓存。
   el.settings.classList.remove('open');
   trendOpen = true;
   el.trend.classList.add('open');
@@ -802,6 +807,82 @@ async function saveMilestoneCard() {
 
 // ------------------------------------------------------------ 设置
 
+let myWorks = [], myWorksSeq = 0, myWorksKey = '', myWorksSelected = '', urlEditSeq = 0;
+const accountKey = s => s ? [s.accountUid, s.worksAccountRevision, s.worksAccountBusy, s.webAcctReady, s.webLoggedIn].join('|') : '';
+
+function renderMyWorks() {
+  const query = el.myWorkSearch.value.trim().toLowerCase();
+  const items = myWorks.filter(w => !query || String(w.title).toLowerCase().includes(query) || w.videoId.includes(query));
+  const first = document.createElement('option');
+  first.value = '';
+  first.textContent = items.length ? '请选择作品（最新优先）' : (myWorks.length ? '没有匹配作品' : '暂无作品');
+  el.myWorkSelect.replaceChildren(first);
+  for (const w of items) {
+    const o = document.createElement('option');
+    o.value = w.videoUrl;
+    const d = w.publishedAt ? new Date(w.publishedAt) : null;
+    const date = d && !isNaN(d.getTime()) ? `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}` : '时间未知';
+    o.textContent = date + '　' + (w.title || '未命名作品');
+    el.myWorkSelect.appendChild(o);
+  }
+  if (items.some(w => w.videoUrl === myWorksSelected)) el.myWorkSelect.value = myWorksSelected;
+  el.myWorkSelect.disabled = !items.length || el.btnSave.disabled;
+  el.myWorkSearch.disabled = !myWorks.length;
+}
+
+function clearMyWorks() {
+  myWorksSeq++;
+  myWorks = [];
+  myWorksSelected = '';
+  myWorksKey = '';
+  el.myWorkSearch.value = '';
+  renderMyWorks();
+  el.btnReloadWorks.disabled = true;
+}
+
+async function loadMyWorks() {
+  const key = accountKey(state);
+  if (myWorksKey !== key) clearMyWorks();
+  myWorksKey = key;
+  const seq = ++myWorksSeq;
+  const stillCurrent = () => settingsOpen && seq === myWorksSeq && key === accountKey(state);
+  if (!settingsOpen) return;
+  el.btnReloadWorks.disabled = true;
+  if (state && state.worksAccountBusy) { el.myWorkStatus.textContent = '正在切换账号…'; return; }
+  if (!state || !state.webAcctReady) { el.myWorkStatus.textContent = '正在检查登录状态…'; return; }
+  if (!state.webLoggedIn) { el.myWorkStatus.textContent = '请先登录抖音；也可手动填写视频链接'; return; }
+  const hadList = myWorks.length > 0;
+  el.myWorkStatus.textContent = hadList ? '正在刷新作品列表，保留上次结果…' : '正在读取作品列表…';
+  const retain = text => { el.myWorkStatus.textContent = text + (hadList ? '，保留上次列表' : ''); };
+  try {
+    const out = await window.widget.listVideos();
+    if (!stillCurrent()) return;
+    if (out && out.error === 'need_login') {
+      myWorks = []; myWorksSelected = ''; renderMyWorks();
+      el.myWorkStatus.textContent = '登录失效，请重新扫码登录';
+    } else if (out && out.complete) {
+      myWorks = Array.isArray(out.works) ? out.works : [];
+      myWorksSelected = myWorks.find(w => w.videoUrl === el.fUrl.value.trim())?.videoUrl || '';
+      renderMyWorks();
+      el.myWorkStatus.textContent = myWorks.length ? `共 ${myWorks.length} 条作品，选中即切换并抓取` : '当前账号暂无已发布作品';
+    } else if (hadList) {
+      retain('刷新未完成，可重试');
+    } else if (Array.isArray(out && out.works) && out.works.length) {
+      myWorks = out.works;
+      myWorksSelected = myWorks.find(w => w.videoUrl === el.fUrl.value.trim())?.videoUrl || '';
+      renderMyWorks();
+      el.myWorkStatus.textContent = `已读取 ${myWorks.length} 条，列表不完整，可刷新重试`;
+    } else {
+      const errors = {account_changed:'账号已改变，请刷新', account_changing:'正在切换账号，请稍候', checking_login:'正在检查登录状态'};
+      retain(errors[out && out.error] || '读取作品失败，请刷新重试');
+    }
+  } catch {
+    if (stillCurrent()) retain('读取作品失败，请刷新重试');
+  } finally {
+    if (stillCurrent()) el.btnReloadWorks.disabled = false;
+  }
+}
+
 function fillSettings() {
   if (!state) return;
   el.fUrl.value = state.videoUrl || '';
@@ -824,6 +905,13 @@ function openSettings() {
   }
   settingsOpen = true;
   fillSettings();
+  if (myWorksKey === accountKey(state)) {
+    // 先显示已有缓存，再后台刷新。取消过的未保存选择不能带回来。
+    el.myWorkSearch.value = '';
+    myWorksSelected = myWorks.find(w => w.videoUrl === el.fUrl.value.trim())?.videoUrl || '';
+    renderMyWorks();
+  }
+  loadMyWorks();
   el.settings.classList.add('open');
   el.main.style.visibility = 'hidden';
   window.widget.resize(true);
@@ -831,6 +919,7 @@ function openSettings() {
 
 function closeSettings() {
   settingsOpen = false;
+  myWorksSeq++; // 不接收旧面板的返回结果，不清除同账号已拿到的作品。
   acctListOpen = false;
   relistAccounts();
   el.settings.classList.remove('open');
@@ -856,6 +945,23 @@ el.btnRefresh.addEventListener('click', async () => {
 
 el.btnSettings.addEventListener('click', openSettings);
 el.btnCloseSettings.addEventListener('click', closeSettings);
+el.btnReloadWorks.addEventListener('click', loadMyWorks);
+el.myWorkSearch.addEventListener('input', renderMyWorks);
+el.myWorkSelect.addEventListener('change', () => {
+  if (!settingsOpen || el.btnSave.disabled || myWorksKey !== accountKey(state)) return;
+  const selected = myWorks.find(w => w.videoUrl === el.myWorkSelect.value);
+  if (!selected) return;
+  myWorksSelected = selected.videoUrl;
+  el.fUrl.value = selected.videoUrl;
+  if (selected.videoId === state.videoId) return;
+  // 历史作品选择立即保存并抓取，但保持设置页打开，方便继续调整其他设置。
+  void saveVideoSettings({keepOpen: true});
+});
+el.fUrl.addEventListener('input', () => {
+  urlEditSeq++;
+  myWorksSelected = myWorks.find(w => w.videoUrl === el.fUrl.value.trim())?.videoUrl || '';
+  el.myWorkSelect.value = myWorksSelected;
+});
 
 // 点击数字展开趋势（专注模式下禁止，避免泄露数字）
 el.playBtn.addEventListener('click', () => {
@@ -890,30 +996,50 @@ el.fFocusReport.addEventListener('change', async () => {
   }
 });
 
-el.btnSave.addEventListener('click', async () => {
+async function saveVideoSettings({keepOpen = false} = {}) {
+  if (!settingsOpen || el.btnSave.disabled) return;
+  el.btnSave.disabled = true;
+  const draftSeq = urlEditSeq;
+  const startKey = accountKey(state);
   const payload = {
     videoUrl: el.fUrl.value.trim(),
     auto: el.fAuto.checked,
     refreshMinutes: Number(el.fInterval.value) || 10,
+    ...(myWorksSelected && myWorksSelected === el.fUrl.value.trim() && myWorksKey === accountKey(state)
+      ? {worksSelectionRevision: state.worksAccountRevision} : {}),
   };
-  state = { ...state, ...payload };
-  closeSettings();
-  el.btnSave.disabled = true;
+  if (keepOpen) {
+    renderMyWorks();
+    el.myWorkStatus.textContent = '正在切换作品并抓取…';
+  } else closeSettings();
   try {
     const res = await window.widget.saveVideo(payload);
     if (res && res.state) {
       state = res.state;
       renderAll();
     }
-    if (res && (res.invalidLink || res.archiveError)) {
-      // 无效链接：保留原配置，重新打开设置让输入框回到原值，并提示
-      openSettings();
-      showToast(res.error || '没识别到视频链接，请检查后重试', 4500);
+    if (res && (res.invalidLink || res.archiveError || res.stale)) {
+      // 无效链接：恢复原配置；自动选择时尊重用户是否已主动关闭面板。
+      if (!keepOpen || (settingsOpen && (res.stale || draftSeq === urlEditSeq))) openSettings();
+      showToast(res.stale ? '账号或作品已变化，请重新选择' : (res.error || '没识别到视频链接，请检查后重试'), 4500);
+    } else if (keepOpen && settingsOpen && startKey === accountKey(state) && res?.saved) {
+      // 如果用户在等待中手填其他链接，保留其新输入。
+      if (draftSeq === urlEditSeq) {
+        el.fUrl.value = state.videoUrl || '';
+        myWorksSelected = myWorks.find(w => w.videoUrl === state.videoUrl)?.videoUrl || '';
+      }
+      el.myWorkStatus.textContent = res.ok ? '已切换并抓取，可继续调整设置' : '已切换，数据待刷新；可继续调整设置';
     }
+  } catch {
+    if (!keepOpen && !settingsOpen) openSettings();
+    if (keepOpen && settingsOpen) el.myWorkStatus.textContent = '切换未完成，请重试';
+    showToast('切换未完成，请重试', 4000);
   } finally {
     el.btnSave.disabled = false;
+    if (settingsOpen) renderMyWorks();
   }
-});
+}
+el.btnSave.addEventListener('click', saveVideoSettings);
 
 el.fAuto.addEventListener('change', async () => {
   const st = await window.widget.setAuto(el.fAuto.checked);
@@ -978,6 +1104,14 @@ function applyIncomingState(s) {
   const prev = state;
   const sameCtx = !!prev && prev.accountUid === s.accountUid && prev.videoId === s.videoId;
   state = s;
+  if (accountKey(prev) !== accountKey(s)) {
+    // 即使设置已关闭，换号或退出登录也立即清理旧账号缓存。
+    clearMyWorks();
+    if (settingsOpen) {
+      if (!prev || prev.accountUid !== s.accountUid || s.worksAccountBusy || !s.webLoggedIn) fillSettings();
+      loadMyWorks();
+    }
+  }
   if (prev && !sameCtx) {
     // 换账号/换作品：旧作品的趋势、里程碑横幅、上一条专注提示立即作废
     hideMilestoneBanner();

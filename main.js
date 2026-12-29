@@ -9,6 +9,8 @@ const crypto = require('node:crypto');
 const { HISTORY_LIMIT, normalizeHistory, buildPoint, appendPoint, seriesForMetric, METRIC_KEYS } = require('./lib/trend');
 const { crossedMilestones, markCrossed } = require('./lib/milestone');
 const { createSessionStore, atomicWriteFile } = require('./lib/secure-store');
+const { startCliServer, createCliDispatcher } = require('./lib/cli-control');
+const { buildOwnWorksPageScript, executeOwnWorksPage, failOwnWorks, errorKind, createOwnWorksService } = require('./lib/own-works');
 
 const DATA_DIR = path.join(os.homedir(), '.douyin-widget');
 const LEGACY_CONFIG_PATH = path.join(DATA_DIR, 'config.json');
@@ -222,6 +224,9 @@ let webAcctReady = false;
 let stateEpoch = 0;
 let lastNotice = null;
 let focusTimer = null;
+let cliServer = null;
+let worksAccountRevision = 0;
+let worksAccountBusy = 0;
 let securityNotices = new Map(); // uid -> { reason, at } 登录凭据解密失败等（原文件已保留）
 let encryptionWarned = false;
 
@@ -261,6 +266,8 @@ function publicState() {
     openAtLogin: !!cfg.openAtLogin,
     // 身份与安全提示（渲染端用来隔离趋势数据、显示凭据问题）
     accountUid: activeUid,
+    worksAccountRevision,
+    worksAccountBusy: worksAccountBusy > 0,
     focusMode: !!cfg.focusMode,
     focusReport: cfg.focusReport === 'hourly' ? 'hourly' : 'every100',
     encryptionAvailable: sessionStoreReady(),
@@ -287,6 +294,18 @@ function publicState() {
 function pushState() {
   if (win && !win.isDestroyed()) {
     win.webContents.send('state', publicState());
+  }
+}
+
+async function duringAccountChange(fn) {
+  worksAccountBusy++;
+  worksAccountRevision++;
+  pushState();
+  try { return await fn(); }
+  finally {
+    worksAccountBusy--;
+    worksAccountRevision++;
+    pushState();
   }
 }
 
@@ -440,6 +459,7 @@ async function switchAccount(uid) {
   cfgPath = path.join(acctDir, 'config.json');
   // 账号切换后，之前发出但还没回来的抓取请求一律作废
   stateEpoch++;
+  worksAccountRevision++;
   if (isGuestUid(id)) {
     try {
       await session.fromPartition(PARTITION).clearStorageData({
@@ -865,7 +885,7 @@ function startLoginPoll() {
       const loginSes = session.fromPartition(LOGIN_PARTITION);
       if (await hasLogin(loginSes)) {
         stopLoginPoll();
-        await finishTempLogin(loginSes);
+        await duringAccountChange(() => finishTempLogin(loginSes));
       }
     } catch (e) {
       logApp(`login poll error ${String((e && e.message) || e)}`);
@@ -974,13 +994,18 @@ const pageWorkListScript = `async function (videoId) {
   const out = { found: null, pages: 0, items: 0, needLogin: false };
   try {
     let cursor = 0;
-    for (let page = 0; page < 8; page++) {
+    const seen = new Set();
+    const deadline = Date.now() + 60000;
+    for (let page = 0; page < 1000 && Date.now() < deadline; page++) {
+      if (seen.has(String(cursor))) { out.error = 'cursor loop'; break; }
+      seen.add(String(cursor));
       const url =
         '/janus/douyin/creator/pc/work_list?status=0&count=12&max_cursor=' +
         encodeURIComponent(String(cursor)) +
         '&scene=star_atlas&device_platform=android&creator_pc_work_manage_version=1&aid=1128';
       const r = await fetch(url, {
         credentials: 'include',
+        signal: AbortSignal.timeout(Math.max(1, Math.min(10000, deadline - Date.now()))),
         headers: { accept: 'application/json, text/plain, */*' },
       });
       if (r.status === 401 || r.status === 403) {
@@ -1003,7 +1028,8 @@ const pageWorkListScript = `async function (videoId) {
         out.error = 'status_code ' + j.status_code;
         break;
       }
-      const list = Array.isArray(j.aweme_list) ? j.aweme_list : [];
+      if (!Array.isArray(j.aweme_list)) { out.error = 'invalid response'; break; }
+      const list = j.aweme_list;
       out.pages++;
       out.items += list.length;
       const it = list.find(
@@ -1033,10 +1059,8 @@ const pageWorkListScript = `async function (videoId) {
         };
         break;
       }
-      if (!j.has_more || !j.max_cursor || String(j.max_cursor) === String(cursor)) {
-        out.exhausted = true;
-        break;
-      }
+      if ([false, 0, '0'].includes(j.has_more)) { out.exhausted = true; break; }
+      if (![true, 1, '1'].includes(j.has_more) || j.max_cursor == null || j.max_cursor === '' || !list.length) { out.error = 'invalid cursor'; break; }
       cursor = j.max_cursor;
     }
   } catch (e) {
@@ -1079,16 +1103,16 @@ async function fetchCreatorWork(videoId) {
     }
 
     let out = null;
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 2; i++) {
       try {
         out = await Promise.race([
           w.webContents.executeJavaScript(`(${pageWorkListScript})(${JSON.stringify(videoId)})`),
-          sleep(8000).then(() => ({ error: 'timeout' })),
+          sleep(65000).then(() => ({ error: 'timeout' })),
         ]);
       } catch (e) {
         out = { error: String((e && e.message) || e) };
       }
-      if (out && (out.found || out.needLogin || (!out.error && out.pages > 0))) break;
+      if (out && (out.found || out.needLogin || out.pages > 0 || out.error === 'timeout')) break;
       lastLog.push('   work_list retry ' + i + ': ' + JSON.stringify(out));
       await sleep(1200);
     }
@@ -1126,6 +1150,51 @@ async function fetchCreatorWork(videoId) {
     } catch {}
   }
 }
+
+// 作品选择器：与单作品抓取使用同一创作者中心页面、登录分区与同源分页接口。
+async function fetchOwnWorks() {
+  let w = null, stage = 'login_check';
+  try {
+    if (!(await hasLogin())) {
+      logApp('own_works stage=login_check result=need_login');
+      return failOwnWorks('need_login');
+    }
+    stage = 'window_create';
+    w = new BrowserWindow({
+      show: false, width: 1360, height: 900,
+      webPreferences: { partition: PARTITION, backgroundThrottling: false, contextIsolation: true, sandbox: false },
+    });
+    w.webContents.setAudioMuted(true);
+    w.webContents.setUserAgent(UA);
+    stage = 'navigation';
+    const ready = new Promise(resolve => w.webContents.once('dom-ready', resolve));
+    w.loadURL('https://creator.douyin.com/creator-micro/content/manage').catch(() => {});
+    await Promise.race([ready, sleep(10000)]);
+    const finalUrl = w.webContents.getURL();
+    if (/login|passport|sso/i.test(finalUrl)) {
+      logApp('own_works stage=navigation result=need_login');
+      return failOwnWorks('need_login');
+    }
+    if (!finalUrl.startsWith('https://creator.douyin.com/')) {
+      logApp('own_works stage=navigation result=page_unavailable');
+      return failOwnWorks('page_unavailable');
+    }
+    stage = 'execute';
+    const code = buildOwnWorksPageScript();
+    return await executeOwnWorksPage(() => w.webContents.executeJavaScript(code), logApp);
+  } catch (e) {
+    const kind = errorKind(e);
+    logApp(`own_works stage=${stage} kind=${kind} result=failed`);
+    return failOwnWorks('request_failed', {stage, kind});
+  } finally { if (w) try { w.destroy(); } catch {} }
+}
+
+const listOwnWorks = createOwnWorksService(() => ({
+  key: worksAccountRevision + ':' + activeUid,
+  busy: worksAccountBusy > 0,
+  ready: webAcctReady,
+  loggedIn: !!(webAcct.loggedIn && activeUid && !isGuestUid(activeUid) && webAcct.uid === activeUid),
+}), fetchOwnWorks);
 
 // 公开视频详情：打开公开视频页，从 aweme/detail 响应里读作者 uid、发布时间、点赞/评论/收藏/分享
 // 用 CDP 的 Fetch 域在响应阶段直接取 body（Network.getResponseBody 对详情接口会偶发拿不到）
@@ -2346,6 +2415,7 @@ function expandWindow(expanded) {
 // ---------------------------------------------------------------- ipc
 
 ipcMain.handle('get-state', () => publicState());
+ipcMain.handle('list-videos', () => listOwnWorks());
 
 // 仅保存统计点和已提醒的里程碑。每个账号单独存放，不并行刷新旧作品。
 function archivePath(id) {
@@ -2371,13 +2441,15 @@ function prepareWorkSwitch(id) {
   return restored;
 }
 
-ipcMain.handle('save-video', async (_e, payload) => {
-  const { videoUrl, publishedAt, auto, refreshMinutes } = payload || {};
+async function saveVideo(payload) {
+  const { videoUrl, publishedAt, auto, refreshMinutes, worksSelectionRevision } = payload || {};
+  const selectionIsStale = () => worksAccountBusy > 0 || (worksSelectionRevision != null && worksSelectionRevision !== worksAccountRevision);
+  if (selectionIsStale()) return { ok: false, stale: true, state: publicState() };
   const entryCtx = captureWriteCtx();
   if (typeof videoUrl === 'string') {
     const nextUrl = videoUrl.trim();
     const resolved = await resolveShortLink(nextUrl);
-    if (!isWriteCtxCurrent(entryCtx)) {
+    if (!isWriteCtxCurrent(entryCtx) || selectionIsStale()) {
       return { ok: false, stale: true, state: publicState() };
     }
     // 先校验能否识别出视频 ID，通过前不改任何配置：无效链接不混存新 URL 与旧作品 ID
@@ -2424,8 +2496,9 @@ ipcMain.handle('save-video', async (_e, payload) => {
   scheduleRefresh();
   pushState();
   const r = await refreshNow();
-  return { ...r, state: publicState() };
-});
+  return { ...r, saved: true, state: publicState() };
+}
+ipcMain.handle('save-video', (_e, payload) => saveVideo(payload));
 
 ipcMain.handle('set-metrics', (_e, payload) => {
   const p = payload || {};
@@ -2530,13 +2603,13 @@ ipcMain.handle('login', async () => {
 ipcMain.handle('list-accounts', () => listKnownAccounts());
 
 ipcMain.handle('switch-account', async (_e, uid) => {
-  const r = await switchToAccount(uid);
+  const r = await duringAccountChange(() => switchToAccount(uid));
   return { ...r, state: publicState(), accounts: listKnownAccounts() };
 });
 
 // 退出当前账号：清掉它的主分区 cookie + 该账号的 session.json，并切到未登录模式；
 // 其他账号记住的登录态不受影响，仍留在切换列表里
-ipcMain.handle('logout', async () => {
+async function logoutAccount() {
   stopLoginPoll();
   if (loginWin && !loginWin.isDestroyed()) loginWin.close();
   const cur = activeUid;
@@ -2572,6 +2645,10 @@ ipcMain.handle('logout', async () => {
   } else {
     setStatus('need_config', '还没填视频链接');
   }
+  return publicState();
+}
+ipcMain.handle('logout', async () => {
+  await duringAccountChange(logoutAccount);
   return publicState();
 });
 
@@ -2694,6 +2771,15 @@ app.whenReady().then(async () => {
   refreshWebAccount();
   if (!shotPath && activeUid && !isGuestUid(activeUid)) saveSession(activeUid);
 
+  if (!shotPath) {
+    try {
+      cliServer = await startCliServer(DATA_DIR, createCliDispatcher({
+        getState: publicState, saveVideo, refresh: refreshNow, listVideos: listOwnWorks,
+        getTrend: metric => ({ videoId: cfg.videoId, metric, points: seriesForMetric(cfg.history, cfg.videoId, metric), limit: HISTORY_LIMIT }),
+      }));
+    } catch (e) { logApp('CLI server unavailable: ' + (e.code || 'setup failed')); }
+  }
+
   if (shotPath) {
     // headless screenshot mode for development verification
     win.webContents.once('did-finish-load', async () => {
@@ -2764,6 +2850,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+  if (cliServer) cliServer.close();
   if (loginPoll) clearInterval(loginPoll);
   if (refreshTimer) clearInterval(refreshTimer);
   if (focusTimer) clearInterval(focusTimer);
